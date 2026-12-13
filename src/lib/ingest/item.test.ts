@@ -1,9 +1,19 @@
 import { describe, expect, it } from "vitest";
 import type { Understanding } from "@/lib/ai/understand";
-import { buildItemDraft, formatSavedReply, hasUnderstandableContent, type IngestSource, noteSource } from "./item";
+import {
+  buildItemDraft,
+  formatSavedReply,
+  hasUnderstandableContent,
+  imageSource,
+  type IngestSource,
+  noteSource,
+  pdfSource,
+  SAVED_LEAD,
+  savedLeadFor,
+  voiceSource,
+} from "./item";
 import { INSTAGRAM_NOTICE } from "./link";
 
-const TZ = "Asia/Kolkata";
 
 const understanding: Understanding = {
   title: "Rust ownership explained",
@@ -14,6 +24,7 @@ const understanding: Understanding = {
   entities: [{ name: "Rust", type: "tech" }],
   action_items: [],
   suggested_reminder: null,
+  date_question: null,
 };
 
 const webSource: IngestSource = {
@@ -28,34 +39,25 @@ const webSource: IngestSource = {
 describe("formatSavedReply", () => {
   it("uses the specified format", () => {
     const draft = buildItemDraft(webSource, "", understanding);
-    expect(formatSavedReply(draft, TZ)).toBe(
+    expect(formatSavedReply(draft)).toBe(
       "✅ Saved: *Rust ownership explained*\nA walkthrough of borrowing and lifetimes.\n🏷 rust · low",
     );
   });
 
-  it("adds the found date in the user's time zone", () => {
+  it("does not mention a found date: that is asked as a separate question", () => {
     const draft = buildItemDraft(webSource, "", {
       ...understanding,
       priority: "high",
       suggested_reminder: { title: "Deadline", startAt: "2026-12-19T12:30:00Z", allDay: false },
     });
-    expect(formatSavedReply(draft, TZ)).toBe(
-      "✅ Saved: *Rust ownership explained*\nA walkthrough of borrowing and lifetimes.\n🏷 rust · high\n" +
-        "📅 Found a date: Sat 19 Dec, 6:00 PM. Reply *remind* to add it to your calendar.",
+    expect(formatSavedReply(draft)).toBe(
+      "✅ Saved: *Rust ownership explained*\nA walkthrough of borrowing and lifetimes.\n🏷 rust · high",
     );
-  });
-
-  it("shows only the day for an all-day date", () => {
-    const draft = buildItemDraft(webSource, "", {
-      ...understanding,
-      suggested_reminder: { title: "Exam", startAt: "2026-12-19T00:00:00+05:30", allDay: true },
-    });
-    expect(formatSavedReply(draft, TZ)).toContain("📅 Found a date: Sat 19 Dec. Reply *remind*");
   });
 
   it("keeps the bold title intact when it contains asterisks or newlines", () => {
     const draft = buildItemDraft(webSource, "", { ...understanding, title: "5 *amazing*\ntips" });
-    expect(formatSavedReply(draft, TZ).split("\n")[0]).toBe("✅ Saved: *5 amazing tips*");
+    expect(formatSavedReply(draft).split("\n")[0]).toBe("✅ Saved: *5 amazing tips*");
   });
 
   it("appends the notice and tolerates a missing summary/topic", () => {
@@ -67,7 +69,7 @@ describe("formatSavedReply", () => {
       notice: INSTAGRAM_NOTICE,
       hint: null,
     };
-    expect(formatSavedReply(buildItemDraft(instagram, "", null), TZ)).toBe(
+    expect(formatSavedReply(buildItemDraft(instagram, "", null))).toBe(
       `✅ Saved: *Instagram post*\n🏷 medium\n${INSTAGRAM_NOTICE}`,
     );
   });
@@ -77,6 +79,7 @@ describe("buildItemDraft", () => {
   it("maps understanding to item columns and keeps the user's note in content_text", () => {
     const draft = buildItemDraft(webSource, "read before Monday", {
       ...understanding,
+      action_items: ["Read the borrowing chapter"],
       suggested_reminder: { title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false },
     });
     expect(draft).toEqual({
@@ -89,9 +92,28 @@ describe("buildItemDraft", () => {
       contentKind: "article",
       priority: "low",
       entities: [{ name: "Rust", type: "tech" }],
+      actionItems: ["Read the borrowing chapter"],
       suggestedReminder: { title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false },
+      dateQuestion: null,
       notice: null,
     });
+  });
+
+  it("drops the suggested reminder when there is a date question", () => {
+    const dateQuestion = {
+      question: "Which 5th?",
+      options: [
+        { label: "5 Jan", startAt: "2027-01-05T00:00:00+05:30", allDay: true },
+        { label: "5 Feb", startAt: "2027-02-05T00:00:00+05:30", allDay: true },
+      ],
+    };
+    const draft = buildItemDraft(webSource, "", {
+      ...understanding,
+      suggested_reminder: { title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false },
+      date_question: dateQuestion,
+    });
+    expect(draft.suggestedReminder).toBeNull();
+    expect(draft.dateQuestion).toEqual(dateQuestion);
   });
 
   it("falls back to sensible defaults without understanding", () => {
@@ -104,6 +126,7 @@ describe("buildItemDraft", () => {
       contentKind: "article",
       priority: "medium",
       entities: [],
+      actionItems: [],
       suggestedReminder: null,
     });
     expect(buildItemDraft({ ...webSource, sourceType: "youtube", title: null }, "", null)).toMatchObject({
@@ -128,5 +151,41 @@ describe("hasUnderstandableContent", () => {
     expect(hasUnderstandableContent(empty, "  ")).toBe(false);
     expect(hasUnderstandableContent(empty, "my note")).toBe(true);
     expect(hasUnderstandableContent(webSource, "")).toBe(true);
+  });
+});
+
+describe("media sources", () => {
+  it("image: stores OCR text and the description, with the caption as the note", () => {
+    const source = imageSource({ ocr_text: "TOTAL ₹2,400", description: "A photo of an electricity bill." });
+    expect(source).toMatchObject({ sourceType: "image", sourceUrl: null });
+    const draft = buildItemDraft(source, "pay this", null);
+    expect(draft.contentText).toBe("Note: pay this\n\nText in image:\nTOTAL ₹2,400\n\nDescription: A photo of an electricity bill.");
+    expect(draft.title).toBe("Image");
+    expect(draft.sourceType).toBe("image");
+  });
+
+  it("image without text: description only", () => {
+    expect(imageSource({ ocr_text: "", description: "A sunset." }).content).toBe("Description: A sunset.");
+  });
+
+  it("pdf: key text under the filename; filename title as fallback", () => {
+    const source = pdfSource("Invoice_March.pdf", "Amount due: 500", "Invoice March");
+    expect(source.content).toBe("File: Invoice_March.pdf\n\nAmount due: 500");
+    expect(buildItemDraft(source, "", null).title).toBe("Invoice March");
+    expect(buildItemDraft(pdfSource(null, "x", null), "", null).title).toBe("PDF document");
+  });
+
+  it("voice: the transcript is a note", () => {
+    const draft = buildItemDraft(voiceSource(" buy milk "), "", null);
+    expect(draft).toMatchObject({ sourceType: "voice", contentText: "buy milk", title: "buy milk", contentKind: "note" });
+  });
+
+  it("the saved reply starts with 🖼 for images and 📄 for PDFs", () => {
+    const draft = { title: "Bill", summary: null, topic: "bills", priority: "high" as const, notice: null };
+    expect(formatSavedReply(draft, savedLeadFor("image"))).toBe("🖼 Saved: *Bill*\n🏷 bills · high");
+    expect(formatSavedReply(draft, savedLeadFor("pdf"))).toMatch(/^📄 Saved: \*Bill\*/u);
+    expect(formatSavedReply(draft, savedLeadFor("voice"))).toMatch(/^✅ Saved/u);
+    expect(formatSavedReply(draft)).toMatch(/^✅ Saved/u);
+    expect(SAVED_LEAD.updated).toBe("✏️ Updated");
   });
 });

@@ -9,6 +9,7 @@ import {
   pgTable,
   text,
   timestamp,
+  uniqueIndex,
   uuid,
   vector,
 } from "drizzle-orm/pg-core";
@@ -27,7 +28,7 @@ const tsvector = customType<{ data: string }>({
 
 // ---------- enums ----------
 
-export const inboundTypeEnum = pgEnum("inbound_type", ["text", "image", "document", "audio", "other"]);
+export const inboundTypeEnum = pgEnum("inbound_type", ["text", "image", "document", "audio", "interactive", "other"]);
 export const inboundStatusEnum = pgEnum("inbound_status", ["received", "processing", "done", "failed", "ignored"]);
 export const sourceTypeEnum = pgEnum("source_type", ["text", "link", "youtube", "instagram", "image", "pdf", "voice"]);
 export const contentKindEnum = pgEnum("content_kind", [
@@ -44,6 +45,8 @@ export const contentKindEnum = pgEnum("content_kind", [
 export const priorityEnum = pgEnum("priority", ["high", "medium", "low"]);
 export const itemStatusEnum = pgEnum("item_status", ["active", "archived"]);
 export const reminderStatusEnum = pgEnum("reminder_status", ["pending_calendar", "scheduled", "failed", "cancelled"]);
+export const questionKindEnum = pgEnum("question_kind", ["intent_unclear", "offer_reminder", "date_pick", "link_note", "voice_check"]);
+export const questionStatusEnum = pgEnum("question_status", ["open", "answered", "superseded", "expired", "cancelled"]);
 export const googleConnectionStatusEnum = pgEnum("google_connection_status", ["active", "revoked"]);
 
 // ---------- tables ----------
@@ -54,8 +57,12 @@ export const users = pgTable("users", {
   displayName: text("display_name"),
   timezone: text("timezone").notNull().default("Asia/Kolkata"),
   lastInboundAt: tstz("last_inbound_at"),
+  /** The last numbered list shown to the user, so "2" can mean its second entry. */
+  lastList: jsonb("last_list").$type<LastList | null>(),
   createdAt: createdAt(),
 });
+
+export type LastList = { type: string; ids: string[]; shownAt: string };
 
 export const inboundMessages = pgTable(
   "inbound_messages",
@@ -92,6 +99,7 @@ export const items = pgTable(
     contentKind: contentKindEnum("content_kind").notNull().default("other"),
     priority: priorityEnum("priority").notNull().default("medium"),
     entities: jsonb("entities").$type<unknown[]>().notNull().default([]),
+    actionItems: jsonb("action_items").$type<string[]>().notNull().default([]),
     suggestedReminder: jsonb("suggested_reminder").$type<SuggestedReminder | null>(),
     waMessageId: text("wa_message_id"),
     status: itemStatusEnum("status").notNull().default("active"),
@@ -171,3 +179,34 @@ export const pendingNotes = pgTable("pending_notes", {
   createdAt: createdAt(),
   deliveredAt: tstz("delivered_at"),
 });
+
+export type QuestionOption = { id: string; label: string };
+
+/**
+ * A clarifying question Nexus asked. At most one per user is "open" (partial
+ * unique index). `context` holds what is needed to act on the answer.
+ */
+export const conversationQuestions = pgTable(
+  "conversation_questions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    kind: questionKindEnum("kind").notNull(),
+    question: text("question").notNull(),
+    options: jsonb("options").$type<QuestionOption[]>().notNull().default([]),
+    context: jsonb("context").$type<Record<string, unknown>>().notNull().default({}),
+    status: questionStatusEnum("status").notNull().default("open"),
+    /** Ids of the outbound WhatsApp messages that asked it (for swipe-replies and taps). */
+    waMessageIds: text("wa_message_ids").array().notNull().default(sql`'{}'::text[]`),
+    rounds: integer("rounds").notNull().default(1),
+    expiresAt: tstz("expires_at").notNull(),
+    createdAt: createdAt(),
+    resolvedAt: tstz("resolved_at"),
+  },
+  (t) => [
+    uniqueIndex("conversation_questions_one_open_idx").on(t.userId).where(sql`status = 'open'`),
+    index("conversation_questions_user_created_idx").on(t.userId, t.createdAt.desc()),
+  ],
+);

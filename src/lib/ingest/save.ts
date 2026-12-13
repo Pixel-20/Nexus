@@ -31,6 +31,7 @@ export async function saveItem(userId: string, waMessageId: string, draft: ItemD
       contentKind: draft.contentKind,
       priority: draft.priority,
       entities: draft.entities,
+      actionItems: draft.actionItems,
       suggestedReminder: draft.suggestedReminder,
     })
     .returning({ id: items.id });

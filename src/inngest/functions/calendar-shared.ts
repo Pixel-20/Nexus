@@ -5,6 +5,18 @@ import type { ReminderForEvent } from "@/lib/calendar/event";
 import { getDb } from "@/lib/db/client";
 import { reminders } from "@/lib/db/schema";
 
+/**
+ * Reply when a reminder can't be added because there is no usable Google
+ * connection. A user who never connected gets a first-time connect link, not
+ * a "disconnected" warning. Either way the reminder stays pending and is added
+ * on (re)connect by flush-pending-reminders.
+ */
+export function calendarNotConnectedReply(title: string, url: string, hadConnection: boolean): string {
+  return hadConnection
+    ? `⚠️ Google Calendar is disconnected. I saved '${title}' and will add it once you reconnect (10 min link): ${url}`
+    : `📅 To add '${title}' to your calendar, connect Google Calendar first (10 min link): ${url}\nI'll add it as soon as you're connected.`;
+}
+
 /** Step outputs are JSON, so dates travel as ISO strings. */
 export type SerializedReminder = Omit<ReminderForEvent, "startAt"> & { startAt: string };
 

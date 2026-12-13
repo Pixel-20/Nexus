@@ -1,4 +1,4 @@
-import { type Content, GoogleGenAI, type MediaResolution, type Part } from "@google/genai";
+import { type Content, FinishReason, GoogleGenAI, type MediaResolution, type Part } from "@google/genai";
 import { z } from "zod";
 import { env } from "@/lib/env";
 
@@ -184,6 +184,16 @@ async function callModel(args: {
       thoughtsTokens: usage?.thoughtsTokenCount,
       totalTokens: usage?.totalTokenCount,
     });
+    if (res.candidates?.[0]?.finishReason === FinishReason.MAX_TOKENS) {
+      // No maxOutputTokens is set, so this is the model's own cap: the JSON is cut off.
+      console.warn("[gemini] output hit MAX_TOKENS; JSON is likely truncated", {
+        label,
+        model,
+        attempt,
+        outputTokens: usage?.candidatesTokenCount,
+        thoughtsTokens: usage?.thoughtsTokenCount,
+      });
+    }
     return res.text ?? "";
   } catch (err) {
     console.warn("[gemini] call failed", {

@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { CalendarDisconnectedError, describeGoogleError, getAccessToken, revoke } from "@/lib/calendar/client";
 import { createConnectToken } from "@/lib/calendar/connect-tokens";
+import { createReminderForItem, itemReminderReply, latestRemindableItem } from "@/lib/calendar/item-reminder";
 import { formatDate, formatReminderTime } from "@/lib/calendar/event";
 import { connectUrl } from "@/lib/calendar/oauth";
 import { getDb } from "@/lib/db/client";
@@ -14,6 +15,7 @@ const COMMANDS = {
   "calendar status": "calendar_status",
   "disconnect calendar": "disconnect_calendar",
   "test reminder": "test_reminder",
+  remind: "remind",
   help: "help",
 } as const;
 
@@ -35,7 +37,11 @@ export const HELP_TEXT = [
   "• disconnect calendar — unlink it",
   "• test reminder — add a test event 3 minutes from now",
   "• help — this list",
+  "",
+  "Tap a button or reply with a number to answer my questions · skip — drop my question · remind — add the last date I found",
 ].join("\n");
+
+export const NOTHING_TO_REMIND_REPLY = "Nothing to remind — tell me what and when.";
 
 /** Case-insensitive exact match after trimming and collapsing whitespace. */
 export function parseCommand(text: string | null | undefined): CommandName | null {
@@ -120,6 +126,13 @@ export async function runCommand(command: CommandName, ctx: { userId: string }):
         reply: `Test reminder saved for ${formatReminderTime(startAt, timezone, false)}. Adding it to Google Calendar…`,
         reminderCreatedId: row.id,
       };
+    }
+
+    case "remind": {
+      // For when the offer_reminder question expired or was skipped.
+      const itemId = await latestRemindableItem(userId);
+      if (!itemId) return { reply: NOTHING_TO_REMIND_REPLY };
+      return itemReminderReply(await createReminderForItem(userId, itemId));
     }
 
     case "help":

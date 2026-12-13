@@ -4,10 +4,10 @@ import { createConnectToken } from "@/lib/calendar/connect-tokens";
 import { formatReminderTime } from "@/lib/calendar/event";
 import { connectUrl } from "@/lib/calendar/oauth";
 import { getDb } from "@/lib/db/client";
-import { reminders } from "@/lib/db/schema";
+import { googleConnections, reminders } from "@/lib/db/schema";
 import { appendPendingNotes, sendTextToUser } from "@/lib/whatsapp/client";
 import { inngest, reminderCreated } from "../client";
-import { deserializeReminder, scheduleReminder, serializeReminder } from "./calendar-shared";
+import { calendarNotConnectedReply, deserializeReminder, scheduleReminder, serializeReminder } from "./calendar-shared";
 
 export const createCalendarEvent = inngest.createFunction(
   {
@@ -60,11 +60,13 @@ export const createCalendarEvent = inngest.createFunction(
 
     if ("disconnected" in outcome) {
       const text = await step.run("compose-disconnected", async () => {
+        const [conn] = await getDb()
+          .select({ userId: googleConnections.userId })
+          .from(googleConnections)
+          .where(eq(googleConnections.userId, userId))
+          .limit(1);
         const token = await createConnectToken(userId);
-        return appendPendingNotes(
-          userId,
-          `⚠️ Google Calendar is disconnected. I saved '${reminder.title}' and will add it once you reconnect (10 min link): ${connectUrl(token)}`,
-        );
+        return appendPendingNotes(userId, calendarNotConnectedReply(reminder.title, connectUrl(token), Boolean(conn)));
       });
       await step.run("send-disconnected", () => sendTextToUser(userId, text));
       return { disconnected: true };

@@ -8,6 +8,27 @@
       "when": 1797083713613,
       "tag": "0000_init",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797146722677,
+      "tag": "0001_unknown_warpath",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797147619427,
+      "tag": "0002_aberrant_monster_badoon",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797150187073,
+      "tag": "0003_wild_leo",
+      "breakpoints": true
     }
   ]
 }
