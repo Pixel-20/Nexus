@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseAllowedWaIds, parseEnv } from "./env";
+import { parseAllowedTelegramIds, parseAllowedWaIds, parseEnv } from "./env";
 
 const KEY_32 = Buffer.alloc(32, 7).toString("base64");
 
@@ -86,5 +86,67 @@ describe("parseEnv", () => {
   it("requires TOKEN_ENCRYPTION_KEY to decode to 32 bytes", () => {
     const short = Buffer.alloc(16).toString("base64");
     expect(() => parseEnv({ ...valid, TOKEN_ENCRYPTION_KEY: short })).toThrow(/TOKEN_ENCRYPTION_KEY/);
+  });
+});
+
+describe("CHANNEL", () => {
+  const {
+    ALLOWED_WA_IDS: _a,
+    WHATSAPP_TOKEN: _t,
+    WHATSAPP_PHONE_NUMBER_ID: _p,
+    WHATSAPP_APP_SECRET: _s,
+    WHATSAPP_VERIFY_TOKEN: _v,
+    ...shared
+  } = valid;
+  const telegram = {
+    ...shared,
+    CHANNEL: "telegram",
+    TELEGRAM_BOT_TOKEN: "123456:ABC-def",
+    TELEGRAM_WEBHOOK_SECRET: "s3cret_value-1",
+    ALLOWED_TELEGRAM_IDS: "111222333, 444555666",
+  };
+
+  it("defaults to whatsapp, which needs the WhatsApp vars but not the Telegram ones", () => {
+    expect(parseEnv(valid).CHANNEL).toBe("whatsapp");
+    expect(parseEnv(valid).TELEGRAM_BOT_TOKEN).toBeUndefined();
+    expect(() => parseEnv(shared)).toThrow(
+      /Missing: ALLOWED_WA_IDS, WHATSAPP_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_APP_SECRET, WHATSAPP_VERIFY_TOKEN/,
+    );
+  });
+
+  it("telegram needs the Telegram vars but not the WhatsApp ones", () => {
+    const env = parseEnv(telegram);
+    expect(env.CHANNEL).toBe("telegram");
+    expect(env.ALLOWED_TELEGRAM_IDS).toEqual(["111222333", "444555666"]);
+    expect(env.WHATSAPP_TOKEN).toBeUndefined();
+    expect(() => parseEnv({ ...shared, CHANNEL: "telegram" })).toThrow(
+      /Missing: TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, ALLOWED_TELEGRAM_IDS/,
+    );
+  });
+
+  it("rejects an unknown channel", () => {
+    expect(() => parseEnv({ ...valid, CHANNEL: "sms" })).toThrow(/CHANNEL/);
+  });
+
+  it("TELEGRAM_WEBHOOK_SECRET must be 1-256 chars of A-Z a-z 0-9 _ -, and errors never echo it", () => {
+    expect(parseEnv({ ...telegram, TELEGRAM_WEBHOOK_SECRET: "a".repeat(256) }).TELEGRAM_WEBHOOK_SECRET).toHaveLength(256);
+    for (const bad of ["has space", "semi;colon", "a".repeat(257), "é"]) {
+      let message = "";
+      try {
+        parseEnv({ ...telegram, TELEGRAM_WEBHOOK_SECRET: bad });
+      } catch (e) {
+        message = (e as Error).message;
+      }
+      expect(message).toMatch(/TELEGRAM_WEBHOOK_SECRET: must be 1-256 characters/);
+      expect(message).not.toContain(bad);
+    }
+  });
+
+  it("ALLOWED_TELEGRAM_IDS must be numeric user ids", () => {
+    expect(parseAllowedTelegramIds(" 123, 456 ,123")).toEqual(["123", "456"]);
+    expect(() => parseAllowedTelegramIds("@someone")).toThrow(/numeric/);
+    expect(() => parseAllowedTelegramIds("+123")).toThrow(/numeric/);
+    expect(() => parseAllowedTelegramIds(" , ")).toThrow(/at least one/);
+    expect(() => parseEnv({ ...telegram, ALLOWED_TELEGRAM_IDS: "-100123" })).toThrow(/ALLOWED_TELEGRAM_IDS/);
   });
 });

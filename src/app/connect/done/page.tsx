@@ -1,27 +1,33 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
 import type { ConnectStatus } from "@/lib/calendar/oauth";
+import { CHANNEL_LABELS, commandHint } from "@/lib/channels/wording";
+import { env } from "@/lib/env";
 
 export const metadata: Metadata = {
   title: "Google Calendar · Nexus",
   robots: { index: false, follow: false },
 };
 
-const MESSAGES: Record<ConnectStatus, string> = {
-  connected: "Google Calendar is connected. Nexus will confirm on WhatsApp.",
-  cancelled: "You cancelled, so nothing was connected. Send 'connect calendar' on WhatsApp to try again.",
-  missing_scope:
-    "Calendar access wasn't granted. Send 'connect calendar' on WhatsApp again and leave the calendar checkbox ticked.",
-  expired: "This link expired or was already used. Send 'connect calendar' on WhatsApp for a new one.",
-  error: "Something went wrong connecting Google Calendar. Send 'connect calendar' on WhatsApp to try again.",
-};
+function messages(): Record<ConnectStatus, string> {
+  const on = CHANNEL_LABELS[env.CHANNEL];
+  const send = `Send ${commandHint(env.CHANNEL, "connect calendar")} on ${on}`;
+  return {
+    connected: `Google Calendar is connected. Nexus will confirm on ${on}.`,
+    cancelled: `You cancelled, so nothing was connected. ${send} to try again.`,
+    missing_scope: `Calendar access wasn't granted. ${send} again and leave the calendar checkbox ticked.`,
+    expired: `This link expired or was already used. ${send} for a new one.`,
+    error: `Something went wrong connecting Google Calendar. ${send} to try again.`,
+  };
+}
 
 type SearchParams = Promise<Record<string, string | string[] | undefined>>;
 
 async function StatusMessage({ searchParams }: { searchParams: SearchParams }) {
   const { status } = await searchParams;
-  const key = typeof status === "string" && Object.hasOwn(MESSAGES, status) ? (status as ConnectStatus) : "error";
-  return <p>{MESSAGES[key]}</p>;
+  const all = messages();
+  const key = typeof status === "string" && Object.hasOwn(all, status) ? (status as ConnectStatus) : "error";
+  return <p>{all[key]}</p>;
 }
 
 export default function DonePage({ searchParams }: { searchParams: SearchParams }) {

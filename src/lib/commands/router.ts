@@ -6,9 +6,11 @@ import { formatDate, formatReminderTime } from "@/lib/calendar/event";
 import { connectUrl } from "@/lib/calendar/oauth";
 import { getDb } from "@/lib/db/client";
 import { googleConnections, reminders, users } from "@/lib/db/schema";
+import { commandHint } from "@/lib/channels/wording";
+import type { ChannelName } from "@/lib/channels/types";
 import { env } from "@/lib/env";
 
-/** Fixed WhatsApp commands, matched before any other processing. */
+/** Fixed commands, matched before any other processing. On Telegram, "/connect_calendar" arrives as "connect calendar". */
 
 const COMMANDS = {
   "connect calendar": "connect_calendar",
@@ -17,6 +19,8 @@ const COMMANDS = {
   "test reminder": "test_reminder",
   remind: "remind",
   help: "help",
+  // Telegram's "/start" (see normalizeCommandText); the bare word "start" is not a command.
+  "/start": "start",
 } as const;
 
 export type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
@@ -30,16 +34,33 @@ export type CommandResult = {
 export const TEST_REMINDER_TITLE = "Nexus test reminder";
 const TEST_REMINDER_DELAY_MS = 3 * 60 * 1000;
 
-export const HELP_TEXT = [
-  "Commands:",
-  "• connect calendar — link your Google Calendar",
-  "• calendar status — show which account is linked",
-  "• disconnect calendar — unlink it",
-  "• test reminder — add a test event 3 minutes from now",
-  "• help — this list",
-  "",
-  "Tap a button or reply with a number to answer my questions · skip — drop my question · remind — add the last date I found",
-].join("\n");
+/** The help list. Telegram shows bot commands ("/connect_calendar"); WhatsApp the words. */
+export function helpText(channel: ChannelName): string {
+  const c = (words: string) => (channel === "telegram" ? commandHint(channel, words) : words);
+  return [
+    "Commands:",
+    `• ${c("connect calendar")} — link your Google Calendar`,
+    `• ${c("calendar status")} — show which account is linked`,
+    `• ${c("disconnect calendar")} — unlink it`,
+    `• ${c("test reminder")} — add a test event 3 minutes from now`,
+    `• ${c("remind")} — add the last date I found to your calendar`,
+    `• ${c("help")} — this list`,
+    "",
+    "When I ask you a question:",
+    "• tap a button, or reply with its number",
+    "• reply skip to ignore it",
+  ].join("\n");
+}
+
+/** The WhatsApp help list. */
+export const HELP_TEXT = helpText("whatsapp");
+
+export const WELCOME_LINE = "Hi! Send me notes, links, photos, PDFs or voice notes — I'll save them and remind you of dates.";
+
+/** The reply to Telegram's /start: a greeting on top of the help list. */
+export function startText(channel: ChannelName): string {
+  return `${WELCOME_LINE}\n\n${helpText(channel)}`;
+}
 
 export const NOTHING_TO_REMIND_REPLY = "Nothing to remind — tell me what and when.";
 
@@ -86,7 +107,7 @@ export async function runCommand(command: CommandName, ctx: { userId: string }):
         .from(googleConnections)
         .where(eq(googleConnections.userId, userId))
         .limit(1);
-      if (!conn || conn.status !== "active") return { reply: "Not connected. Send 'connect calendar'." };
+      if (!conn || conn.status !== "active") return { reply: `Not connected. Send ${commandHint(env.CHANNEL, "connect calendar")}.` };
 
       // Ask Google, not the cached access token: a revoked grant only shows up on refresh.
       // getAccessToken marks the connection revoked on invalid_grant.
@@ -136,6 +157,9 @@ export async function runCommand(command: CommandName, ctx: { userId: string }):
     }
 
     case "help":
-      return { reply: HELP_TEXT };
+      return { reply: helpText(env.CHANNEL) };
+
+    case "start":
+      return { reply: startText(env.CHANNEL) };
   }
 }

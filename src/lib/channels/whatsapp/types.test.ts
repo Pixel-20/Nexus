@@ -2,9 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   extractMessages,
   inboundMessageSchema,
-  isUnreadableTap,
   messageTime,
-  toInboundReply,
+  toInboundEvent,
   toInboundType,
   webhookPayloadSchema,
 } from "./types";
@@ -86,63 +85,69 @@ describe("toInboundType", () => {
 });
 
 const base = { from: "919876543210", id: "wamid.IN", timestamp: "1765540800" };
+const NOW = new Date("2026-12-12T12:00:00Z");
+const event = (msg: Record<string, unknown>, name: string | null = null) =>
+  toInboundEvent(inboundMessageSchema.parse({ ...base, ...msg }), name, NOW);
 
-describe("interactive replies", () => {
+describe("toInboundEvent", () => {
+  it("normalizes a text message", () => {
+    expect(event({ type: "text", text: { body: "hello" } }, "Asha")).toEqual({
+      channel: "whatsapp",
+      externalUserId: "919876543210",
+      chatId: "919876543210",
+      externalMessageId: "wamid.IN",
+      displayName: "Asha",
+      sentAt: "2025-12-12T12:00:00.000Z",
+      type: "text",
+      text: "hello",
+    });
+  });
+
+  it("carries media: id as ref, MIME, filename and caption", () => {
+    expect(event({ type: "document", document: { id: "M", mime_type: "application/pdf", filename: "a.pdf", caption: "c" } }).media).toEqual({
+      ref: "M",
+      mimeType: "application/pdf",
+      filename: "a.pdf",
+      caption: "c",
+    });
+    expect(event({ type: "audio", audio: { id: "A", mime_type: "audio/ogg; codecs=opus", voice: true } })).toMatchObject({
+      type: "audio",
+      media: { ref: "A", mimeType: "audio/ogg; codecs=opus" },
+    });
+  });
+
   it("parses a reply-button tap with its context", () => {
-    const msg = inboundMessageSchema.parse({
-      ...base,
+    const e = event({
       context: { from: "15550001111", id: "wamid.QUESTION" },
       type: "interactive",
       interactive: { type: "button_reply", button_reply: { id: "q-id:yes", title: "Add reminder" } },
     });
-    expect(toInboundReply(msg)).toEqual({
-      text: null,
-      buttonId: "q-id:yes",
-      buttonTitle: "Add reminder",
-      contextId: "wamid.QUESTION",
-      errorCodes: [],
-    });
+    expect(e).toMatchObject({ type: "interactive", tap: { data: "q-id:yes", unreadable: false }, replyToMessageId: "wamid.QUESTION" });
+    expect(e.text).toBeUndefined();
   });
 
   it("parses a list pick", () => {
-    const msg = inboundMessageSchema.parse({
-      ...base,
+    const e = event({
       context: { id: "wamid.QUESTION" },
       type: "interactive",
       interactive: { type: "list_reply", list_reply: { id: "q-id:d2", title: "Fri 5 Jan", description: "x" } },
     });
-    expect(toInboundReply(msg)).toMatchObject({ buttonId: "q-id:d2", buttonTitle: "Fri 5 Jan" });
+    expect(e.tap).toEqual({ data: "q-id:d2", unreadable: false });
   });
 
   it("parses the type \"button\" shape (payload + text)", () => {
-    const msg = inboundMessageSchema.parse({
-      ...base,
-      context: { from: "15550001111", id: "wamid.QUESTION" },
-      type: "button",
-      button: { payload: "q-id:no", text: "No thanks" },
-    });
-    expect(toInboundReply(msg)).toMatchObject({ buttonId: "q-id:no", buttonTitle: "No thanks", contextId: "wamid.QUESTION" });
+    const e = event({ context: { from: "15550001111", id: "wamid.QUESTION" }, type: "button", button: { payload: "q-id:no", text: "No thanks" } });
+    expect(e).toMatchObject({ type: "interactive", tap: { data: "q-id:no", unreadable: false }, replyToMessageId: "wamid.QUESTION" });
   });
 
-  it("parses a swipe-reply as text plus context.id", () => {
-    const msg = inboundMessageSchema.parse({
-      ...base,
-      context: { from: "15550001111", id: "wamid.QUESTION" },
-      type: "text",
-      text: { body: "the 6th" },
-    });
-    expect(toInboundReply(msg)).toEqual({
-      text: "the 6th",
-      buttonId: null,
-      buttonTitle: null,
-      contextId: "wamid.QUESTION",
-      errorCodes: [],
-    });
+  it("parses a swipe-reply as text plus replyToMessageId", () => {
+    const e = event({ context: { from: "15550001111", id: "wamid.QUESTION" }, type: "text", text: { body: "the 6th" } });
+    expect(e).toMatchObject({ text: "the 6th", replyToMessageId: "wamid.QUESTION" });
+    expect(e.tap).toBeUndefined();
   });
 
   it("recognises a WhatsApp Web tap that arrived as a 131000 error with context.id", () => {
-    const msg = inboundMessageSchema.parse({
-      ...base,
+    const e = event({
       context: { from: "15550001111", id: "wamid.QUESTION" },
       type: "unsupported",
       errors: [
@@ -154,23 +159,21 @@ describe("interactive replies", () => {
         },
       ],
     });
-    const reply = toInboundReply(msg);
-    expect(reply).toMatchObject({ buttonId: null, contextId: "wamid.QUESTION", errorCodes: [131000] });
-    expect(isUnreadableTap(reply)).toBe(true);
+    expect(e).toMatchObject({ type: "other", tap: { data: null, unreadable: true }, replyToMessageId: "wamid.QUESTION" });
   });
 
   it("does not treat other errors, or a 131000 without context, as a tap", () => {
-    const other = toInboundReply(
-      inboundMessageSchema.parse({ ...base, context: { id: "wamid.Q" }, type: "unsupported", errors: [{ code: 131051 }] }),
-    );
-    expect(isUnreadableTap(other)).toBe(false);
-    const noContext = toInboundReply(inboundMessageSchema.parse({ ...base, type: "unsupported", errors: [{ code: 131000 }] }));
-    expect(isUnreadableTap(noContext)).toBe(false);
+    expect(event({ context: { id: "wamid.Q" }, type: "unsupported", errors: [{ code: 131051 }] }).tap).toBeUndefined();
+    expect(event({ type: "unsupported", errors: [{ code: 131000 }] }).tap).toBeUndefined();
   });
 
   it("ignores text on non-text messages", () => {
-    const msg = inboundMessageSchema.parse({ ...base, type: "image", image: { id: "M" }, text: { body: "x" } });
-    expect(toInboundReply(msg).text).toBeNull();
+    expect(event({ type: "image", image: { id: "M" }, text: { body: "x" } }).text).toBeUndefined();
+  });
+
+  it("marks stickers, videos, locations and contacts as unsupported", () => {
+    for (const type of ["sticker", "video", "location", "contacts"]) expect(event({ type })).toMatchObject({ type: "other", unsupported: true });
+    expect(event({ type: "reaction" }).unsupported).toBeUndefined();
   });
 });
 

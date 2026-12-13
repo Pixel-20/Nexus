@@ -37,15 +37,14 @@ vi.mock("@/lib/ai/media", async (importOriginal) => ({
 }));
 vi.mock("@/lib/ingest/link", () => ({ extractLink: m.extractLink }));
 vi.mock("@/lib/ingest/save", () => ({ saveItem: m.saveItem }));
-vi.mock("@/lib/whatsapp/media", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/whatsapp/media")>()),
-  downloadMedia: m.downloadMedia,
+vi.mock("@/lib/channels", () => ({
+  getChannel: () => ({ name: "whatsapp", label: "WhatsApp", replyWindow: "24h", downloadMedia: m.downloadMedia }),
 }));
 vi.mock("@/lib/conversation/answer", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/conversation/answer")>()),
   findTargetQuestion: async () => null,
 }));
-vi.mock("@/lib/whatsapp/client", () => ({
+vi.mock("@/lib/messaging/send", () => ({
   sendText: m.sendText,
   askQuestion: m.askQuestion,
   claimPendingNotes: async () => [],
@@ -55,6 +54,7 @@ vi.mock("@/lib/whatsapp/client", () => ({
 const { processMessage } = await import("./process-message");
 const { AiQuotaExhaustedError } = await import("@/lib/ai/rate-limit");
 const { AI_LIMIT_REPLY } = await import("@/lib/ingest/item");
+const { inboundMessageSchema, toInboundEvent } = await import("@/lib/channels/whatsapp/types");
 
 const USER_ID = "00000000-0000-4000-8000-000000000001";
 const INBOUND_ID = "00000000-0000-4000-8000-000000000002";
@@ -73,11 +73,10 @@ const step = {
   sendEvent: vi.fn(),
 };
 
+/** A WhatsApp message, stored the way ingestEvent stores it: { event, original }. */
 function inbound(message: Record<string, unknown>) {
-  fake.queue(
-    [{ raw: { id: "wamid.1", from: "919800000000", timestamp: "1", ...message }, waMessageId: "wamid.1" }],
-    [{ waId: "919800000000", timezone: "Asia/Kolkata" }],
-  );
+  const original = inboundMessageSchema.parse({ id: "wamid.1", from: "919800000000", timestamp: "1", ...message });
+  fake.queue([{ raw: { event: toInboundEvent(original, null), original }, externalMessageId: "wamid.1" }], [{ timezone: "Asia/Kolkata" }]);
   return handler({ event: { data: { inboundMessageId: INBOUND_ID, userId: USER_ID } }, step });
 }
 
@@ -121,7 +120,7 @@ describe("process-message at the daily AI limit", () => {
       ...NO_AI_FIELDS,
     });
     expect(m.understand).not.toHaveBeenCalled();
-    expect(m.sendText).toHaveBeenCalledExactlyOnceWith("919800000000", AI_LIMIT_REPLY);
+    expect(m.sendText).toHaveBeenCalledExactlyOnceWith(USER_ID, AI_LIMIT_REPLY);
     expect(m.askQuestion).not.toHaveBeenCalled();
     expect(steps).toContain("mark-done");
   });
@@ -135,7 +134,7 @@ describe("process-message at the daily AI limit", () => {
     await inbound({ type: "text", text: { body: "Idea: flashcards from voice notes" } });
 
     expect(savedDraft()).toMatchObject({ contentText: "Idea: flashcards from voice notes", ...NO_AI_FIELDS });
-    expect(m.sendText).toHaveBeenCalledExactlyOnceWith("919800000000", AI_LIMIT_REPLY);
+    expect(m.sendText).toHaveBeenCalledExactlyOnceWith(USER_ID, AI_LIMIT_REPLY);
   });
 
   it("a link whose reading hits the limit: the whole text (URL included) is the note", async () => {
@@ -148,7 +147,7 @@ describe("process-message at the daily AI limit", () => {
       ...NO_AI_FIELDS,
     });
     expect(m.understand).not.toHaveBeenCalled();
-    expect(m.sendText).toHaveBeenCalledExactlyOnceWith("919800000000", AI_LIMIT_REPLY);
+    expect(m.sendText).toHaveBeenCalledExactlyOnceWith(USER_ID, AI_LIMIT_REPLY);
   });
 
   it("a voice note that can't be transcribed: saved as a placeholder to transcribe later", async () => {
@@ -157,7 +156,7 @@ describe("process-message at the daily AI limit", () => {
     await inbound({ type: "audio", audio: { id: "media-1", mime_type: "audio/ogg; codecs=opus", voice: true } });
 
     expect(savedDraft()).toMatchObject({ sourceType: "voice", title: "Voice note", contentText: null, ...NO_AI_FIELDS });
-    expect(m.sendText).toHaveBeenCalledExactlyOnceWith("919800000000", AI_LIMIT_REPLY);
+    expect(m.sendText).toHaveBeenCalledExactlyOnceWith(USER_ID, AI_LIMIT_REPLY);
   });
 
   it("an image that can't be read: saved with its caption", async () => {
@@ -166,7 +165,7 @@ describe("process-message at the daily AI limit", () => {
     await inbound({ type: "image", image: { id: "media-2", mime_type: "image/jpeg", caption: "receipt" } });
 
     expect(savedDraft()).toMatchObject({ sourceType: "image", title: "Image", contentText: "Note: receipt", ...NO_AI_FIELDS });
-    expect(m.sendText).toHaveBeenCalledExactlyOnceWith("919800000000", AI_LIMIT_REPLY);
+    expect(m.sendText).toHaveBeenCalledExactlyOnceWith(USER_ID, AI_LIMIT_REPLY);
   });
 
   it("greetings need no AI: answered even at the limit", async () => {
@@ -176,5 +175,13 @@ describe("process-message at the daily AI limit", () => {
     await inbound({ type: "text", text: { body: "thanks!" } });
     expect(m.saveItem).not.toHaveBeenCalled();
     expect(m.sendText.mock.calls[0][1]).not.toBe(AI_LIMIT_REPLY);
+  });
+
+  it("a row from before Phase T (raw WhatsApp message, no event) is marked ignored, not processed", async () => {
+    fake.queue([{ raw: { id: "wamid.old", from: "919800000000", timestamp: "1", type: "text" }, externalMessageId: "wamid.old" }]);
+    const result = await handler({ event: { data: { inboundMessageId: INBOUND_ID, userId: USER_ID } }, step });
+    expect(result).toEqual({ ignored: true });
+    expect(fake.ops.some((op) => op.calls.some((c) => c.method === "set" && (c.args[0] as { status?: string }).status === "ignored"))).toBe(true);
+    expect(m.sendText).not.toHaveBeenCalled();
   });
 });

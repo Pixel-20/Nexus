@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { InboundReply } from "@/lib/whatsapp/types";
+import type { InboundAnswer } from "@/lib/channels/types";
 import { routeInbound } from "./route";
 
-const none: InboundReply = { text: null, buttonId: null, buttonTitle: null, contextId: null, errorCodes: [] };
-const text = (t: string, contextId: string | null = null): InboundReply => ({ ...none, text: t, contextId });
+const none: InboundAnswer = {};
+const text = (t: string, replyToMessageId?: string): InboundAnswer => ({ text: t, ...(replyToMessageId ? { replyToMessageId } : {}) });
 
 describe("routeInbound", () => {
   it("sends commands to the command router, even with a question open", () => {
@@ -45,7 +45,7 @@ describe("routeInbound", () => {
   });
 
   it("routes button taps to their question, or reports a stale tap", () => {
-    const tap = { ...none, buttonId: "q:yes", buttonTitle: "Add reminder", contextId: "wamid.Q" };
+    const tap: InboundAnswer = { tap: { data: "q:yes", unreadable: false }, replyToMessageId: "wamid.Q" };
     expect(routeInbound({ messageType: "interactive", inbound: tap, isCommand: false, via: "context" })).toEqual({
       type: "answer",
     });
@@ -58,7 +58,7 @@ describe("routeInbound", () => {
   });
 
   it("handles a 131000 tap: ask for the number if context.id is our question", () => {
-    const broken: InboundReply = { ...none, contextId: "wamid.Q", errorCodes: [131000] };
+    const broken: InboundAnswer = { tap: { data: null, unreadable: true }, replyToMessageId: "wamid.Q" };
     expect(routeInbound({ messageType: "unsupported", inbound: broken, isCommand: false, via: "context" })).toEqual({
       type: "unreadable_tap",
     });
@@ -71,6 +71,14 @@ describe("routeInbound", () => {
     expect(routeInbound({ messageType: "image", inbound: none, isCommand: false, via: "open" })).toEqual({
       type: "new_message",
     });
+  });
+});
+
+describe("routeInbound: Telegram", () => {
+  it("routes a callback_query tap to its question via the tapped message, or reports it stale", () => {
+    const tap: InboundAnswer = { tap: { data: "0123:yes", unreadable: false }, replyToMessageId: "42:7" };
+    expect(routeInbound({ messageType: "interactive", inbound: tap, isCommand: false, via: "context" })).toEqual({ type: "answer" });
+    expect(routeInbound({ messageType: "interactive", inbound: tap, isCommand: false, via: null })).toEqual({ type: "stale_tap" });
   });
 });
 

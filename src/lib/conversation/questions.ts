@@ -39,7 +39,7 @@ function toQuestion(row: Row): Question {
     options: row.options,
     context: row.context,
     status: row.status,
-    waMessageIds: row.waMessageIds,
+    outboundMessageIds: row.outboundMessageIds,
     rounds: row.rounds,
     expiresAt: row.expiresAt.toISOString(),
     createdAt: row.createdAt.toISOString(),
@@ -186,10 +186,10 @@ export async function openQuestion(userId: string, spec: QuestionSpec, now: Date
 }
 
 /** Records the outbound message ids that asked the question. */
-export async function setQuestionMessageIds(questionId: string, userId: string, waMessageIds: string[]): Promise<void> {
+export async function setQuestionMessageIds(questionId: string, userId: string, outboundMessageIds: string[]): Promise<void> {
   await getDb()
     .update(conversationQuestions)
-    .set({ waMessageIds })
+    .set({ outboundMessageIds })
     .where(and(eq(conversationQuestions.id, questionId), eq(conversationQuestions.userId, userId)));
 }
 
@@ -205,25 +205,25 @@ function recentAnswerable(userId: string, now: Date) {
 }
 
 /**
- * The user's question from the last 2 hours that was asked by `waMessageId`
- * (a swipe-reply or tap points at it via context.id) — even if superseded,
+ * The user's question from the last 2 hours that was asked by `messageId`
+ * (a swipe-reply or tap points at it via replyToMessageId) — even if superseded,
  * as long as it was not answered or cancelled.
  */
-export async function findQuestionByWaMessageId(
+export async function findQuestionByOutboundMessageId(
   userId: string,
-  waMessageId: string,
+  messageId: string,
   now: Date = new Date(),
 ): Promise<Question | null> {
   const [row] = await getDb()
     .select()
     .from(conversationQuestions)
-    .where(and(recentAnswerable(userId, now), sql`${waMessageId} = any(${conversationQuestions.waMessageIds})`))
+    .where(and(recentAnswerable(userId, now), sql`${messageId} = any(${conversationQuestions.outboundMessageIds})`))
     .orderBy(desc(conversationQuestions.createdAt))
     .limit(1);
   return row ? toQuestion(row) : null;
 }
 
-/** Same rules as findQuestionByWaMessageId, by question id (from a button id). */
+/** Same rules as findQuestionByOutboundMessageId, by question id (from a button id). */
 export async function findRecentQuestion(userId: string, questionId: string, now: Date = new Date()): Promise<Question | null> {
   if (!z.uuid().safeParse(questionId).success) return null;
   const [row] = await getDb()

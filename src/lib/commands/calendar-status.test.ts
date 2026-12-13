@@ -29,6 +29,7 @@ vi.mock("@/lib/calendar/crypto", async (importOriginal) => ({
 }));
 
 vi.mock("@/lib/calendar/connect-tokens", () => ({ createConnectToken: mocks.createConnectToken }));
+vi.mock("@/lib/env", () => ({ env: { CHANNEL: "whatsapp", DEFAULT_TIMEZONE: "Asia/Kolkata" } }));
 
 vi.mock("@/lib/db/client", () => ({
   getDb: () => ({

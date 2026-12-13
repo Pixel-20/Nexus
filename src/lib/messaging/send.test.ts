@@ -10,9 +10,16 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/db/client", () => ({ getDb: () => fake.db }));
-vi.mock("@/lib/env", () => ({
-  env: { ALLOWED_WA_IDS: ["919876543210"], GRAPH_API_VERSION: "v23.0", WHATSAPP_PHONE_NUMBER_ID: "PHONE", WHATSAPP_TOKEN: "tok" },
+const env = vi.hoisted(() => ({
+  CHANNEL: "whatsapp" as "whatsapp" | "telegram",
+  ALLOWED_WA_IDS: ["919876543210"],
+  ALLOWED_TELEGRAM_IDS: ["4242"],
+  GRAPH_API_VERSION: "v23.0",
+  WHATSAPP_PHONE_NUMBER_ID: "PHONE",
+  WHATSAPP_TOKEN: "tok",
+  TELEGRAM_BOT_TOKEN: "123:SECRET",
 }));
+vi.mock("@/lib/env", () => ({ env }));
 vi.mock("@/lib/calendar/testing-warning", () => ({ queueTestingModeWarning: vi.fn() }));
 vi.mock("@/lib/conversation/questions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/conversation/questions")>()),
@@ -22,7 +29,8 @@ vi.mock("@/lib/conversation/questions", async (importOriginal) => ({
 }));
 vi.stubGlobal("fetch", mocks.fetch);
 
-const { askQuestion, MAX_BUTTON_BODY_LENGTH, prepareButtons, sendButtons } = await import("./client");
+const { askQuestion, prepareButtons, sendButtons, sendText } = await import("./send");
+const { MAX_BUTTON_BODY_LENGTH } = await import("@/lib/channels/whatsapp/client");
 
 const WA = "919876543210";
 const USER = "user-1";
@@ -32,8 +40,8 @@ let sentBodies: Record<string, unknown>[] = [];
 let nextId = 0;
 
 /** The recipient check: a user whose last message was `ago` ms ago. */
-function recipient(agoMs = 60_000) {
-  fake.queue([{ id: USER, lastInboundAt: new Date(Date.now() - agoMs) }]);
+function recipient(agoMs = 60_000, externalId = WA, channel: "whatsapp" | "telegram" = "whatsapp") {
+  fake.queue([{ id: USER, channel, externalId, lastInboundAt: new Date(Date.now() - agoMs) }]);
 }
 
 beforeEach(() => {
@@ -42,8 +50,12 @@ beforeEach(() => {
   nextId = 0;
   vi.spyOn(console, "info").mockImplementation(() => {});
   vi.spyOn(console, "warn").mockImplementation(() => {});
-  mocks.fetch.mockReset().mockImplementation(async (_url: string, init: { body: string }) => {
+  env.CHANNEL = "whatsapp";
+  mocks.fetch.mockReset().mockImplementation(async (url: string, init: { body: string }) => {
     sentBodies.push(JSON.parse(init.body));
+    if (url.startsWith("https://api.telegram.org/")) {
+      return new Response(JSON.stringify({ ok: true, result: { message_id: ++nextId, chat: { id: 4242 } } }), { status: 200 });
+    }
     return new Response(JSON.stringify({ messages: [{ id: `wamid.OUT${++nextId}` }] }), { status: 200 });
   });
   for (const m of [mocks.openQuestion, mocks.resolveQuestion, mocks.setQuestionMessageIds]) m.mockReset();
@@ -66,7 +78,7 @@ describe("prepareButtons", () => {
 describe("sendButtons", () => {
   it("sends Meta's interactive reply-button payload and returns the message id", async () => {
     recipient();
-    const result = await sendButtons(WA, "Add it?", [
+    const result = await sendButtons(USER, "Add it?", [
       { id: `${Q_ID}:yes`, title: "Add reminder" },
       { id: `${Q_ID}:no`, title: "No thanks" },
     ]);
@@ -94,7 +106,7 @@ describe("sendButtons", () => {
   it("sends the start of a long body as text and the last part (≤1024) with the buttons", async () => {
     recipient();
     const body = `${"word ".repeat(300).trim()}\n\nShall I?`;
-    const result = await sendButtons(WA, body, [{ id: "q:yes", title: "Yes" }]);
+    const result = await sendButtons(USER, body, [{ id: "q:yes", title: "Yes" }]);
     expect(result.status).toBe("sent");
     expect(sentBodies.map((b) => b.type)).toEqual(["text", "interactive"]);
     const interactive = sentBodies[1].interactive as { body: { text: string } };
@@ -103,39 +115,41 @@ describe("sendButtons", () => {
   });
 
   it("refuses non-allowlisted recipients", async () => {
-    await expect(sendButtons("15550000000", "x", [{ id: "q:a", title: "A" }])).rejects.toThrow(/allowlisted/);
+    recipient(60_000, "15550000000");
+    await expect(sendButtons(USER, "x", [{ id: "q:a", title: "A" }])).rejects.toThrow(/allowlisted/);
   });
 
   it("never sends outside the 24h window: queues the text as a pending note", async () => {
     recipient(24 * 60 * 60 * 1000);
     fake.queue([{ id: "note-1" }]);
-    const result = await sendButtons(WA, "Add it?", [{ id: "q:yes", title: "Yes" }]);
+    const result = await sendButtons(USER, "Add it?", [{ id: "q:yes", title: "Yes" }]);
     expect(result).toEqual({ status: "queued", pendingNoteId: "note-1", reason: "reply_window_closed" });
     expect(mocks.fetch).not.toHaveBeenCalled();
   });
 });
 
-describe("askQuestion", () => {
-  const question = (options: { id: string; label: string }[]) => ({
-    id: Q_ID,
-    userId: USER,
-    kind: "offer_reminder",
-    question: "Add it?",
-    options,
-    context: {},
-    status: "open",
-    waMessageIds: [],
-    rounds: 1,
-    expiresAt: "",
-    createdAt: "",
-    resolvedAt: null,
-  });
-  const spec = { kind: "offer_reminder" as const, question: "Add it?", options: [], context: {} };
+const question = (options: { id: string; label: string }[]) => ({
+  id: Q_ID,
+  userId: USER,
+  kind: "offer_reminder",
+  question: "Add it?",
+  options,
+  context: {},
+  status: "open",
+  outboundMessageIds: [],
+  rounds: 1,
+  expiresAt: "",
+  createdAt: "",
+  resolvedAt: null,
+});
+const spec = { kind: "offer_reminder" as const, question: "Add it?", options: [], context: {} };
 
+
+describe("askQuestion", () => {
   it("≤3 options → reply buttons; stores the sent message ids on the question", async () => {
     mocks.openQuestion.mockResolvedValue(question([{ id: "yes", label: "Add reminder" }, { id: "no", label: "No thanks" }]));
     recipient();
-    const result = await askQuestion(USER, WA, spec);
+    const result = await askQuestion(USER, spec);
     expect(result).toEqual({ questionId: Q_ID, status: "sent", messageIds: ["wamid.OUT1"] });
     expect(sentBodies[0].type).toBe("interactive");
     expect(mocks.setQuestionMessageIds).toHaveBeenCalledWith(Q_ID, USER, ["wamid.OUT1"]);
@@ -144,7 +158,7 @@ describe("askQuestion", () => {
   it(">3 options → a numbered text list", async () => {
     mocks.openQuestion.mockResolvedValue(question(["A", "B", "C", "D"].map((l, i) => ({ id: `o${i}`, label: l }))));
     recipient();
-    await askQuestion(USER, WA, spec);
+    await askQuestion(USER, spec);
     expect(sentBodies[0]).toMatchObject({
       type: "text",
       text: { body: "Add it?\n1) A\n2) B\n3) C\n4) D\nReply with a number, or *skip*." },
@@ -155,7 +169,7 @@ describe("askQuestion", () => {
     mocks.openQuestion.mockResolvedValue(question([{ id: "yes", label: "Yes" }, { id: "no", label: "No" }]));
     recipient(24 * 60 * 60 * 1000);
     fake.queue([{ id: "note-1" }]);
-    const result = await askQuestion(USER, WA, spec);
+    const result = await askQuestion(USER, spec);
     expect(result.status).toBe("cancelled");
     expect(mocks.resolveQuestion).toHaveBeenCalledWith(Q_ID, USER, "cancelled");
     expect(mocks.setQuestionMessageIds).not.toHaveBeenCalled();
@@ -165,7 +179,48 @@ describe("askQuestion", () => {
     mocks.openQuestion.mockResolvedValue(question([{ id: "yes", label: "Yes" }, { id: "no", label: "No" }]));
     recipient();
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ error: { code: 131026, message: "x" } }), { status: 400 }));
-    await expect(askQuestion(USER, WA, spec)).rejects.toThrow(/WhatsApp API error/);
+    await expect(askQuestion(USER, spec)).rejects.toThrow(/WhatsApp API error/);
     expect(mocks.resolveQuestion).toHaveBeenCalledWith(Q_ID, USER, "cancelled");
+  });
+});
+
+describe("Telegram (CHANNEL=telegram)", () => {
+  const TG = "4242";
+
+  it("has no 24h guard: sends even a day after the user's last message", async () => {
+    env.CHANNEL = "telegram";
+    recipient(3 * 24 * 60 * 60 * 1000, TG, "telegram");
+    const result = await sendText(USER, "📅 Added: *Dentist*");
+    expect(result).toEqual({ status: "sent", messageIds: ["4242:1"] });
+    expect(sentBodies[0]).toEqual({
+      chat_id: TG,
+      text: "📅 Added: <b>Dentist</b>",
+      parse_mode: "HTML",
+      link_preview_options: { is_disabled: true },
+    });
+  });
+
+  it("sends buttons as an inline keyboard, one per row, with compact callback_data; ids stored as '<chat>:<message>'", async () => {
+    env.CHANNEL = "telegram";
+    mocks.openQuestion.mockResolvedValue(question([{ id: "yes", label: "Add reminder" }, { id: "no", label: "No thanks" }]));
+    recipient(60_000, TG, "telegram");
+    const result = await askQuestion(USER, spec);
+    expect(result.messageIds).toEqual(["4242:1"]);
+    expect(sentBodies[0].reply_markup).toEqual({
+      inline_keyboard: [
+        [{ text: "Add reminder", callback_data: `${Q_ID.replace(/-/g, "")}:yes` }],
+        [{ text: "No thanks", callback_data: `${Q_ID.replace(/-/g, "")}:no` }],
+      ],
+    });
+    expect(mocks.setQuestionMessageIds).toHaveBeenCalledWith(Q_ID, USER, ["4242:1"]);
+  });
+
+  it("refuses a user from the other channel, and Telegram ids not on ALLOWED_TELEGRAM_IDS", async () => {
+    env.CHANNEL = "telegram";
+    recipient(60_000, WA, "whatsapp");
+    await expect(sendText(USER, "hi")).rejects.toThrow(/CHANNEL is telegram/);
+    recipient(60_000, "999", "telegram");
+    await expect(sendText(USER, "hi")).rejects.toThrow(/allowlisted/);
+    expect(mocks.fetch).not.toHaveBeenCalled();
   });
 });

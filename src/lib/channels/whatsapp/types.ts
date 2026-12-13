@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { InboundEvent, InboundType } from "../types";
 
 /**
  * Zod schemas for the WhatsApp Cloud API webhook payload. Only the fields we
@@ -51,35 +52,6 @@ export type InboundMessage = z.infer<typeof inboundMessageSchema>;
 /** Meta's error code on button taps from WhatsApp Web/Desktop that arrive without the button_reply. */
 export const TAP_UNREADABLE_ERROR_CODE = 131000;
 
-/** The parts of an inbound message that the question/answer flow needs. Plain JSON. */
-export type InboundReply = {
-  text: string | null;
-  /** Our button id ("<questionId>:<optionId>") from a tap or list pick. */
-  buttonId: string | null;
-  buttonTitle: string | null;
-  /** wamid of the message being replied to / whose button was tapped. */
-  contextId: string | null;
-  errorCodes: number[];
-};
-
-export function toInboundReply(message: InboundMessage): InboundReply {
-  const reply = message.interactive?.button_reply ?? message.interactive?.list_reply;
-  const buttonId = reply?.id ?? message.button?.payload ?? null;
-  const buttonTitle = reply?.title ?? message.button?.text ?? null;
-  return {
-    text: message.type === "text" ? (message.text?.body ?? null) : null,
-    buttonId: buttonId || null,
-    buttonTitle: buttonTitle || null,
-    contextId: message.context?.id || null,
-    errorCodes: (message.errors ?? []).map((e) => e.code).filter((c): c is number => typeof c === "number"),
-  };
-}
-
-/** A tap Meta could not deliver (131000), still pointing at our message via context.id. */
-export function isUnreadableTap(reply: InboundReply): boolean {
-  return reply.buttonId === null && reply.contextId !== null && reply.errorCodes.includes(TAP_UNREADABLE_ERROR_CODE);
-}
-
 export const contactSchema = z.looseObject({
   wa_id: z.string(),
   profile: z.looseObject({ name: z.string().optional() }).optional(),
@@ -123,7 +95,7 @@ export const webhookPayloadSchema = z.looseObject({
 export type WebhookPayload = z.infer<typeof webhookPayloadSchema>;
 
 /** Maps Meta's message type to our `inbound_type` enum. */
-export function toInboundType(type: string): "text" | "image" | "document" | "audio" | "interactive" | "other" {
+export function toInboundType(type: string): InboundType {
   if (type === "interactive" || type === "button") return "interactive";
   return type === "text" || type === "image" || type === "document" || type === "audio" ? type : "other";
 }
@@ -149,4 +121,48 @@ export function extractMessages(payload: WebhookPayload): { message: InboundMess
     }
   }
   return out;
+}
+
+/** Message types we acknowledge but can't save yet. */
+const UNSUPPORTED_TYPES = new Set(["sticker", "video", "location", "contacts"]);
+
+/**
+ * WhatsApp message → normalized InboundEvent. context.id → replyToMessageId;
+ * button_reply / list_reply / button → tap.data; a 131000 error that still
+ * points at one of our messages (a WhatsApp Web tap) → tap.unreadable.
+ */
+export function toInboundEvent(message: InboundMessage, displayName: string | null, now: Date = new Date()): InboundEvent {
+  const type = toInboundType(message.type);
+  const reply = message.interactive?.button_reply ?? message.interactive?.list_reply;
+  const buttonId = reply?.id || message.button?.payload || null;
+  const contextId = message.context?.id || undefined;
+  const errorCodes = (message.errors ?? []).map((e) => e.code);
+  const unreadableTap = !buttonId && Boolean(contextId) && errorCodes.includes(TAP_UNREADABLE_ERROR_CODE);
+
+  const media =
+    type === "image" ? message.image : type === "document" ? message.document : type === "audio" ? message.audio : undefined;
+
+  return {
+    channel: "whatsapp",
+    externalUserId: message.from,
+    chatId: message.from,
+    externalMessageId: message.id,
+    displayName,
+    sentAt: messageTime(message.timestamp, now).toISOString(),
+    type,
+    ...(message.type === "text" && message.text ? { text: message.text.body } : {}),
+    ...(media
+      ? {
+          media: {
+            ref: media.id,
+            ...(media.mime_type ? { mimeType: media.mime_type } : {}),
+            ...(message.document?.filename && type === "document" ? { filename: message.document.filename } : {}),
+            ...(media.caption !== undefined ? { caption: media.caption } : {}),
+          },
+        }
+      : {}),
+    ...(buttonId || unreadableTap ? { tap: { data: buttonId, unreadable: unreadableTap } } : {}),
+    ...(contextId ? { replyToMessageId: contextId } : {}),
+    ...(UNSUPPORTED_TYPES.has(message.type) ? { unsupported: true } : {}),
+  };
 }

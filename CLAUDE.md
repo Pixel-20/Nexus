@@ -2,15 +2,24 @@
 
 # Nexus
 
-WhatsApp-only personal memory assistant for 1–5 allowlisted users.
+Chat-based personal memory assistant for 1–5 allowlisted users, on **Telegram or WhatsApp**: `CHANNEL=whatsapp | telegram` (default whatsapp) picks the one active platform.
 
 ## Product
 
-- Users forward text, links, images, PDFs and voice notes to Nexus on WhatsApp.
+- Users forward text, links, images, PDFs and voice notes to Nexus on the active channel.
 - Nexus extracts meaning with Gemini and stores each item with an embedding in Postgres (pgvector).
 - Questions are answered with hybrid search (Postgres full-text `search_tsv` + vector similarity).
 - Reminders are created on the user's **own** Google Calendar via OAuth.
-- WhatsApp is only an input/reply channel. **Nexus never sends a message more than 24h after the user's last inbound message** (`users.last_inbound_at`). Anything that can't be sent goes to `pending_notes` and is appended to the next reply.
+- The chat app is only an input/reply channel. **On WhatsApp, Nexus never sends a message more than 24h after the user's last inbound message** (`users.last_inbound_at`); anything that can't be sent goes to `pending_notes` and is appended to the next reply. Telegram has no such window (`channel.replyWindow === "none"`), so the guard is skipped there.
+
+## Channels (Phase T)
+
+- `src/lib/channels/`: one adapter per platform behind `interface Channel` (`sendText`, `sendButtons`, `downloadMedia`, `onProcessingStart?`, `replyWindow`). `getChannel()` returns the adapter for `env.CHANNEL`. Only one channel is active; the other channel's webhook route returns 404.
+- Webhooks turn platform payloads into a normalized `InboundEvent` (`channels/types.ts`, Zod) and call `ingestEvent(event, original)`; `inbound_messages.raw = { event, original }`. process-message reads only `raw.event` (old rows without it → `ignored`).
+- Telegram: Bot API with plain fetch (no SDK). Private chats only. `externalMessageId` = `tg:<chat_id>:<message_id>` (messages) / `tg:cb:<callback_query.id>` (taps). Outbound ids and `replyToMessageId` = `<chat_id>:<message_id>`. Buttons = inline keyboard, one per row; `callback_data` = `<questionId without dashes>:<optionId>` (≤ 64 bytes, asserted); `decodeButtonId` accepts both forms. Replies go as `parse_mode: "HTML"`: escape `& < >`, then `*x*`→`<b>`, `_x_`→`<i>` per chunk, after splitting; URLs untouched; a "can't parse entities" 400 is re-sent as plain text. Bot commands (`/connect_calendar[@bot]`) are rewritten to the router's words ("connect calendar"); `/start` → its own `start` command (greeting line + help; the bare word "start" is not a command). A tap first gets `answerCallbackQuery`, then `editMessageReplyMarkup` with an empty keyboard, then `sendChatAction typing` (all best effort, step `processing-start`). The bot token is in every Telegram URL: never log a URL or put one in an error.
+- The WhatsApp 131000 unreadable-tap path exists only on WhatsApp (`tap.unreadable`).
+- Switch channels: set `CHANNEL` and that channel's vars (see README "Switching channels"), redeploy; for Telegram run `scripts/telegram.ts set-webhook` and `commands`. Users are per channel: a Telegram user is a new user row (no data carried over from WhatsApp).
+- Inngest names are unchanged for continuity: event `whatsapp/message.received`, function `process-whatsapp-message` (they serve both channels).
 
 ## Stack
 
@@ -18,7 +27,8 @@ Next.js 16 App Router · TypeScript (strict) · npm (not pnpm/yarn) · Drizzle O
 
 ## Rules
 
-- Identity = WhatsApp `wa_id`. There is no login system. Only IDs in `ALLOWED_WA_IDS` are served.
+- Identity = `users.channel` + `users.external_id` (WhatsApp wa_id or Telegram user id; unique together). There is no login system. Only ids in the channel's own allowlist are served: `ALLOWED_WA_IDS` (WhatsApp) or `ALLOWED_TELEGRAM_IDS` (Telegram). Replies go to `users.external_id` (a Telegram private chat id equals the user id).
+- Channel vars are required only for the active channel: WhatsApp `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `ALLOWED_WA_IDS`; Telegram `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` (1–256 chars `A-Za-z0-9_-`), `ALLOWED_TELEGRAM_IDS`. They are optional in the `Env` type: narrow with `requireVar` (`channels/require-var.ts`).
 - Every DB query that touches user data MUST filter by `user_id`.
 - All env access goes through `src/lib/env.ts` (`env.X`). Never read `process.env` elsewhere in app code. (Standalone scripts and `drizzle.config.ts` load `.env.local` via dotenv.)
 - Secrets are never logged: no tokens, keys, connection strings, or raw env values in logs or error messages.
@@ -38,11 +48,12 @@ Next.js 16 App Router · TypeScript (strict) · npm (not pnpm/yarn) · Drizzle O
 - At most ONE open question per user (partial unique index). A new question supersedes the old one, after applying the old one's safe default.
 - At most one question per message; at most 2 rounds per topic, then use the safe default.
 - Ask only in the doubt cases in the table below. Never ask "are you sure?" about clear messages.
-- Questions are normal replies inside the 24h window. Nexus never asks first and never chases an unanswered question (expiry is lazy, 2h, no cron).
+- Questions are normal replies (inside the 24h window on WhatsApp). Nexus never asks first and never chases an unanswered question (expiry is lazy, 2h, no cron).
 - The user's answer is untrusted data: fence it in prompts, and validate every button/option id against the user's own question.
-- Order in process-message: taps → commands → the question (context.id swipe-reply / button id / open question) → normal routing. Exception: while a question is open, a message that is only a number, yes/no or skip goes to the question, never to commands.
+- Order in process-message: (Telegram: `processing-start`) → taps → commands → the question (context.id swipe-reply / button id / open question) → normal routing. Exception: while a question is open, a message that is only a number, yes/no or skip goes to the question, never to commands.
 - voice_check's "type it" step takes the next text as it is (`takesTextVerbatim`, match method `text`, no model call).
 - When matchAnswer can't match a reply, exactly ONE model call resolves it (`resolveFreeTextAnswer`): `resolveDateAnswer` for date_pick, `interpretAnswer` for every other kind. Either can say "new_message" (then the question is superseded and the message processed normally). Model output is validated in code (option ids against the question, dates via `acceptDateAnswer`).
+- Conversation code reads `event.tap` (`{ data, unreadable }`) and `event.replyToMessageId`; questions store the outbound ids in `outbound_message_ids`.
 - Answers are claimed atomically (`claimAnswer`, `answeredBy` = inbound message id) inside one memoized step; every answer action must be idempotent.
 - Logs carry question id, kind, status changes and match method (button | context | number | label | yesno | text | ai) — never question or answer text.
 - Meta shapes used: send `type: "interactive"`, `interactive.type: "button"` (≤3 buttons, title ≤20 chars, id ≤256, body ≤1024); inbound `context {from,id}`, `interactive.button_reply|list_reply {id,title}`, `button {payload,text}`. Button id = `<questionId>:<optionId>`. A WhatsApp Web tap can arrive as an `errors` array with code 131000 plus `context.id`: reply asking for the number, keep the question open.
@@ -67,7 +78,8 @@ Next.js 16 App Router · TypeScript (strict) · npm (not pnpm/yarn) · Drizzle O
 ## Media (Phase 5)
 
 - `routeMessage` (pure) picks the reader by WhatsApp type/MIME: image (jpeg/png/webp), PDF, audio (voice notes are OGG/Opus, sent to Gemini as `audio/ogg`: verified to work, no conversion). Other documents → "I can read PDFs, images, links, text and voice notes for now."; sticker/video/location/contacts → "I can't save that type yet."
-- Download + Gemini run in ONE step (`withMedia`): Inngest step results are size-capped JSON, so bytes never cross a step. >20 MB → "That file is too big (max 20 MB)"; 4xx from Graph → "please send it again"; transient errors throw (step retries). The media URL is a credential: never logged.
+- Download + Gemini run in ONE step (`withMedia` → `getChannel().downloadMedia(ref)`): Inngest step results are size-capped JSON, so bytes never cross a step. >20 MB → "That file is too big (max 20 MB)" (WhatsApp cap; Telegram's getFile limit is also 20 MB); a permanent 4xx → "I couldn't download that file from <WhatsApp|Telegram> — please send it again"; transient errors throw (step retries). Media URLs are credentials (Meta's temporary URL; Telegram's contains the bot token): never logged.
+- Telegram media: photo → largest PhotoSize as `image/jpeg`; voice → audio (`audio/ogg` default); audio → audio; document → document (PDFs read, other formats refused like on WhatsApp); sticker/video/video_note/animation/location/contact → "I can't save that type yet."
 - A voice note is transcribed before routing and then handled exactly like typed text (commands, answers to the open question, new message, source_type `voice`). Every voice reply starts with `🎙 Heard: "<120 chars>"` (except when it asks voice_check, which quotes it itself).
 - Images/PDFs are always saved (no intent routing), then the usual date_pick / offer_reminder follow-up.
 
@@ -76,10 +88,11 @@ Next.js 16 App Router · TypeScript (strict) · npm (not pnpm/yarn) · Drizzle O
 ```
 src/
   app/                 Next.js App Router (page.tsx is a plain "Nexus is running." page)
-    api/whatsapp/webhook/route.ts   Meta webhook: GET handshake, POST verify → persist → Inngest
+    api/whatsapp/webhook/route.ts   Meta webhook: GET handshake, POST verify → normalize → ingestEvent (404 unless CHANNEL=whatsapp)
+    api/telegram/webhook/route.ts   Telegram webhook: POST, secret header → normalize → ingestEvent (404 unless CHANNEL=telegram)
     api/inngest/route.ts            Inngest serve() endpoint
     api/google/start|callback       Google OAuth (PKCE, state + connect token in cookies)
-    connect/, connect/done/         Minimal pages for the calendar-connect link
+    connect/, connect/done/         Minimal pages for the calendar-connect link (Telegram: display name; WhatsApp: masked number)
   inngest/
     client.ts          Inngest client + typed events (message.received, reminder/created, calendar/connected)
     functions/         Inngest functions; index.ts lists everything served
@@ -98,9 +111,9 @@ src/
       url.ts           findFirstUrl (URL + rest of text as note), classifyUrl youtube|instagram|web (pure)
       link.ts          extractLink: YouTube oEmbed + Gemini video summary; Instagram never fetched; web via Readability/jsdom
       item.ts          ItemDraft builder + "✅ Saved" reply formatter + intent placeholder replies (pure)
-      media-route.ts   routeMessage: WhatsApp type/MIME → text | image | pdf | voice | fixed reply (pure)
+      media-route.ts   routeMessage: InboundEvent type/MIME → text | image | pdf | voice | fixed reply (pure)
       media.ts         withMedia: download + read in one step; too big / unavailable → reply
-      save.ts          saveItem (idempotent per wa_message_id; embedding null until Phase 6)
+      save.ts          saveItem (idempotent per external_message_id; embedding null until Phase 6)
     calendar/
       crypto.ts        AES-256-GCM for tokens at rest (iv.tag.ciphertext)
       connect-tokens.ts  one-time 10-min connect links (sha256 stored, atomic consume)
@@ -117,13 +130,29 @@ src/
       route.ts         pure: routeInbound (taps → commands → question → normal)
       resolve.ts       free-text fallback (one MODEL_FAST call): resolveDateAnswer + acceptDateAnswer (date_pick), else interpretAnswer
       answer.ts        findTargetQuestion, answerQuestion (skip, rounds, per-kind actions)
-    whatsapp/
-      verify.ts        X-Hub-Signature-256 check, constant-time compare
-      types.ts         Zod webhook payload schemas (loose) + extractMessages, toInboundReply (button/list/context/errors)
-      ingest.ts        allowlist → upsert user → idempotent inbound insert → send event
-      client.ts        sendText / sendButtons (24h guard, splitting), askQuestion, markAsRead, appendPendingNotes / claimPendingNotes
-      media.ts         downloadMedia: Graph media URL → bytes (Bearer on both calls, https only, 20 MB cap, URL never logged)
-      window.ts        isWithinReplyWindow (23h50m), text.ts splitter, allowlist.ts
+    channels/
+      types.ts         Channel interface, InboundEvent (Zod, plain JSON), InboundAnswer
+      index.ts         getChannel(): the adapter for env.CHANNEL
+      media.ts         MAX_MEDIA_BYTES, MediaFile, MediaTooLargeError, MediaDownloadError, readCapped (shared)
+      wording.ts       CHANNEL_LABELS, commandHint ("/connect_calendar" vs "'connect calendar'") (pure)
+      require-var.ts   narrows the active channel's optional env vars
+      whatsapp/
+        verify.ts      X-Hub-Signature-256 check, constant-time compare
+        types.ts       Zod webhook payload schemas (loose) + extractMessages, toInboundEvent (context/taps/131000)
+        client.ts      whatsappChannel: Graph API send text / reply buttons, markAsRead
+        media.ts       downloadMedia: Graph media URL → bytes (Bearer on both calls, https only, 20 MB cap, URL never logged)
+        allowlist.ts   isAllowedWaId, maskWaId, maskPhoneForDisplay
+      telegram/
+        verify.ts      X-Telegram-Bot-Api-Secret-Token check (timing-safe; missing → false)
+        types.ts       loose Update/Message/CallbackQuery schemas, toInboundEvent, command normalization, "<chat>:<msg>" refs
+        format.ts      *bold*/_italic_ → HTML with escaping (pure)
+        client.ts      telegramChannel: callTelegram, TelegramApiError (429 retry_after → RetryAfterError), inline keyboard, onProcessingStart, getFile download
+    messaging/
+      send.ts          sendText / sendButtons / askQuestion / sendTextToUser by user id (allowlist, 24h guard only if replyWindow "24h"), appendPendingNotes / claimPendingNotes
+      ingest.ts        ingestEvent: per-channel allowlist → upsert user on (channel, external_id) → idempotent inbound insert → Inngest event
+      allowlist.ts     isAllowedSender(channel, id, lists), maskId (pure)
+      window.ts        isWithinReplyWindow (23h50m), text.ts splitter + formatWithPendingNotes
+    security/safe-equal.ts  constant-time string compare (WhatsApp verify token, Telegram secret, OAuth state)
     env.ts             Zod-validated, lazily parsed server env (the only env access point)
     env.test.ts        Vitest tests for env parsing
     db/
@@ -134,6 +163,8 @@ scripts/
   db-check.ts          Prints PG version, checks pgvector, lists tables
   test-voice.ts        Transcribes ./samples/voice.ogg (or a given path) with the app's code; samples/ is gitignored
   eval-understand.ts   Real-Gemini eval of understand() (dates, summary length); waits on the shared limiter
+  telegram.ts          Bot setup: me | my-id | set-webhook | info | commands (never prints the token)
+  check-channels.ts    After the Phase T migration: users per channel (masked), id columns present
 drizzle.config.ts      drizzle-kit config (reads DATABASE_URL from .env.local)
 vitest.config.mts      Vitest (node environment, `@` -> src)
 src/test/fake-db.ts    Test helper: records drizzle builder chains in place of getDb()
@@ -150,6 +181,7 @@ npm run db:migrate     # drizzle-kit migrate (apply to DATABASE_URL)
 npx tsx scripts/db-check.ts
 npx tsx scripts/test-voice.ts [path]   # live Gemini check of a voice note
 npx tsx scripts/eval-understand.ts     # live eval of understand(); ≤ GEMINI_RPM calls/min
+npx tsx scripts/telegram.ts <me|my-id|set-webhook|info|commands>   # Telegram bot setup
 ```
 
 npm blocks package install scripts by default. Currently unapproved and not needed: `protobufjs` (postinstall only prints a version warning) and `esbuild` (works via `@esbuild/win32-x64`). Approve per package with `--allow-scripts=<name>` only if something actually breaks; never disable the protection globally.

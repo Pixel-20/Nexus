@@ -25,7 +25,7 @@ function row(overrides: Partial<typeof conversationQuestions.$inferSelect> = {})
     ],
     context: { itemId: "item-1" },
     status: "open" as const,
-    waMessageIds: ["wamid.Q"],
+    outboundMessageIds: ["wamid.Q"],
     rounds: 1,
     expiresAt: new Date("2026-12-13T11:00:00Z"),
     createdAt: new Date("2026-12-13T09:00:00Z"),
@@ -148,11 +148,11 @@ describe("claimAnswer", () => {
 });
 
 describe("findTargetQuestion", () => {
-  const none = { text: null, buttonId: null, buttonTitle: null, contextId: null, errorCodes: [] };
+  const tapOf = (data: string) => ({ tap: { data, unreadable: false } });
 
   it("maps context.id to the question that message asked (even if superseded)", async () => {
     fake.queue([row({ status: "superseded" })]);
-    const target = await findTargetQuestion(USER, { ...none, text: "the 6th", contextId: "wamid.Q" }, NOW);
+    const target = await findTargetQuestion(USER, { text: "the 6th", replyToMessageId: "wamid.Q" }, NOW);
     expect(target).toMatchObject({ via: "context", question: { status: "superseded" } });
     const where = renderSql(argsOf(fake.ops[0], "where")?.[0]);
     expect(where.sql).toContain("any(");
@@ -162,23 +162,30 @@ describe("findTargetQuestion", () => {
 
   it("falls back to the open question when context.id is not one of our questions", async () => {
     fake.queue([], [row()]);
-    const target = await findTargetQuestion(USER, { ...none, text: "1", contextId: "wamid.OTHER" }, NOW);
+    const target = await findTargetQuestion(USER, { text: "1", replyToMessageId: "wamid.OTHER" }, NOW);
     expect(target?.via).toBe("open");
   });
 
   it("finds a tapped question by its button id, scoped to the user", async () => {
     fake.queue([row()]);
-    const target = await findTargetQuestion(USER, { ...none, buttonId: `${row().id}:yes` }, NOW);
+    const target = await findTargetQuestion(USER, tapOf(`${row().id}:yes`), NOW);
+    expect(target?.via).toBe("button");
+    expect(renderSql(argsOf(fake.ops[0], "where")?.[0]).params).toEqual(expect.arrayContaining([USER, row().id]));
+  });
+
+  it("finds a Telegram tap by its compact (dash-less) button id", async () => {
+    fake.queue([row()]);
+    const target = await findTargetQuestion(USER, tapOf(`${row().id.replace(/-/g, "")}:yes`), NOW);
     expect(target?.via).toBe("button");
     expect(renderSql(argsOf(fake.ops[0], "where")?.[0]).params).toEqual(expect.arrayContaining([USER, row().id]));
   });
 
   it("never falls back to the open question for a tap", async () => {
     fake.queue([]);
-    expect(await findTargetQuestion(USER, { ...none, buttonId: `${row().id}:yes` }, NOW)).toBeNull();
+    expect(await findTargetQuestion(USER, tapOf(`${row().id}:yes`), NOW)).toBeNull();
     expect(fake.ops).toHaveLength(1);
     // A button id whose question part is not a uuid is not even looked up.
-    expect(await findTargetQuestion(USER, { ...none, buttonId: "x:yes" }, NOW)).toBeNull();
+    expect(await findTargetQuestion(USER, tapOf("x:yes"), NOW)).toBeNull();
     expect(fake.ops).toHaveLength(1);
   });
 });

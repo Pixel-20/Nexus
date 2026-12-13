@@ -19,7 +19,7 @@ import {
   SOURCE_LABELS,
   voiceSource,
 } from "@/lib/ingest/item";
-import type { InboundReply } from "@/lib/whatsapp/types";
+import type { InboundAnswer } from "@/lib/channels/types";
 import {
   type DateCandidate,
   type DatePickContext,
@@ -39,7 +39,7 @@ import {
   claimAnswer,
   closeWithDefault,
   decodeButtonId,
-  findQuestionByWaMessageId,
+  findQuestionByOutboundMessageId,
   findRecentQuestion,
   getOpenQuestion,
   MAX_ROUNDS,
@@ -97,16 +97,16 @@ export type Target = { question: Question; via: TargetVia };
 
 /**
  * Which of the user's questions this message could answer: the one its
- * context.id points at (swipe-reply or tap), else the one its button id names,
+ * replyToMessageId points at (swipe-reply or tap), else the one its button id names,
  * else the open question. A tap never falls back to the open question.
  */
-export async function findTargetQuestion(userId: string, inbound: InboundReply, now: Date = new Date()): Promise<Target | null> {
-  if (inbound.contextId) {
-    const q = await findQuestionByWaMessageId(userId, inbound.contextId, now);
+export async function findTargetQuestion(userId: string, inbound: InboundAnswer, now: Date = new Date()): Promise<Target | null> {
+  if (inbound.replyToMessageId) {
+    const q = await findQuestionByOutboundMessageId(userId, inbound.replyToMessageId, now);
     if (q) return { question: q, via: "context" };
   }
-  if (inbound.buttonId) {
-    const decoded = decodeButtonId(inbound.buttonId);
+  if (inbound.tap?.data) {
+    const decoded = decodeButtonId(inbound.tap.data);
     const q = decoded ? await findRecentQuestion(userId, decoded.questionId, now) : null;
     return q ? { question: q, via: "button" } : null;
   }

@@ -3,6 +3,7 @@ import { calendarConnected, inngest } from "@/inngest/client";
 import { describeGoogleError } from "@/lib/calendar/client";
 import { consumeConnectToken } from "@/lib/calendar/connect-tokens";
 import { encrypt } from "@/lib/calendar/crypto";
+import { CHANNEL_LABELS } from "@/lib/channels/wording";
 import {
   type ConnectStatus,
   createOAuthClient,
@@ -42,7 +43,7 @@ export async function GET(req: NextRequest) {
   // State first, so a forged callback cannot burn the user's connect token.
   if (!statesMatch(params.get("state"), req.cookies.get(OAUTH_COOKIES.state)?.value)) {
     console.warn("[google] OAuth state mismatch");
-    return clearCookies(new NextResponse("Invalid OAuth state. Start again from WhatsApp.", { status: 400 }));
+    return clearCookies(new NextResponse(`Invalid OAuth state. Start again from ${CHANNEL_LABELS[env.CHANNEL]}.`, { status: 400 }));
   }
 
   const userId = await consumeConnectToken(req.cookies.get(OAUTH_COOKIES.connectToken)?.value);

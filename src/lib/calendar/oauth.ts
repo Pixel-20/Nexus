@@ -1,6 +1,6 @@
 import { OAuth2Client } from "google-auth-library";
 import { env } from "@/lib/env";
-import { safeEqual } from "@/lib/whatsapp/verify";
+import { safeEqual } from "@/lib/security/safe-equal";
 
 export const CALENDAR_EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events";
 export const OAUTH_SCOPES = ["openid", "email", CALENDAR_EVENTS_SCOPE];

@@ -20,7 +20,8 @@ export type Question = {
   options: QuestionOption[];
   context: Record<string, unknown>;
   status: QuestionStatus;
-  waMessageIds: string[];
+  /** Ids of the outbound messages that asked it (WhatsApp wamid / Telegram "<chat_id>:<message_id>"). */
+  outboundMessageIds: string[];
   rounds: number;
   expiresAt: string;
   createdAt: string;
@@ -60,11 +61,31 @@ export function encodeButtonId(questionId: string, optionId: string): string {
   return `${questionId}:${optionId}`;
 }
 
+const COMPACT_UUID = /^[0-9a-f]{32}$/i;
+
+/**
+ * The same id with the question uuid's dashes dropped ("<32 hex>:<optionId>"),
+ * for Telegram's 64-byte callback_data. Ids that aren't "<uuid>:…" stay as they are.
+ */
+export function compactButtonId(id: string): string {
+  const at = id.indexOf(":");
+  if (at <= 0) return id;
+  const questionId = id.slice(0, at);
+  const compact = questionId.replace(/-/g, "");
+  return COMPACT_UUID.test(compact) && compact.length !== questionId.length ? `${compact}${id.slice(at)}` : id;
+}
+
+/** Accepts both "<uuid>:<optionId>" and the compact "<32 hex>:<optionId>"; the question id comes back dashed, lower-case. */
 export function decodeButtonId(id: string | null | undefined): { questionId: string; optionId: string } | null {
   if (!id) return null;
   const at = id.indexOf(":");
   if (at <= 0 || at === id.length - 1) return null;
-  return { questionId: id.slice(0, at), optionId: id.slice(at + 1) };
+  let questionId = id.slice(0, at);
+  if (COMPACT_UUID.test(questionId)) {
+    const h = questionId.toLowerCase();
+    questionId = `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  }
+  return { questionId, optionId: id.slice(at + 1) };
 }
 
 /** Button titles are max 20 characters: cut at a word boundary. */
@@ -130,10 +151,11 @@ export type AnswerMatch =
  */
 export function matchAnswer(
   question: Pick<Question, "id" | "options">,
-  inbound: { text?: string | null; buttonId?: string | null },
+  inbound: { text?: string | null; tap?: { data: string | null } | null },
 ): AnswerMatch {
-  if (inbound.buttonId) {
-    const decoded = decodeButtonId(inbound.buttonId);
+  const buttonId = inbound.tap?.data;
+  if (buttonId) {
+    const decoded = decodeButtonId(buttonId);
     if (!decoded || decoded.questionId !== question.id) return { type: "wrong_question" };
     const option = question.options.find((o) => o.id === decoded.optionId);
     return option ? { type: "option", optionId: option.id, method: "button" } : { type: "wrong_question" };

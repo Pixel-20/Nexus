@@ -47,9 +47,10 @@ import { mediaFailureReply, withMedia } from "@/lib/ingest/media";
 import { fixedReply, type MessageRoute, routeMessage } from "@/lib/ingest/media-route";
 import { saveItem } from "@/lib/ingest/save";
 import { findFirstUrl } from "@/lib/ingest/url";
-import { appendPendingNotes, askQuestion, claimPendingNotes, sendText } from "@/lib/whatsapp/client";
-import { formatWithPendingNotes } from "@/lib/whatsapp/text";
-import { inboundMessageSchema, toInboundReply } from "@/lib/whatsapp/types";
+import { getChannel } from "@/lib/channels";
+import { type InboundAnswer, inboundEventSchema } from "@/lib/channels/types";
+import { appendPendingNotes, askQuestion, claimPendingNotes, sendText } from "@/lib/messaging/send";
+import { formatWithPendingNotes } from "@/lib/messaging/text";
 import { inngest, messageReceived, reminderCreated } from "../client";
 
 const FAILURE_REPLY = "Sorry, something went wrong processing that.";
@@ -59,11 +60,6 @@ const MAX_MEDIA_ORIGINAL_TEXT = 1000;
 /** A spoken command ("Connect calendar.") without the full stop speech-to-text adds. */
 function spokenCommandText(transcript: string): string {
   return transcript.trim().replace(/[.!?।]+$/u, "");
-}
-
-async function getWaId(userId: string): Promise<string | null> {
-  const [user] = await getDb().select({ waId: users.waId }).from(users).where(eq(users.id, userId)).limit(1);
-  return user?.waId ?? null;
 }
 
 export const processMessage = inngest.createFunction(
@@ -83,11 +79,7 @@ export const processMessage = inngest.createFunction(
           .where(and(eq(inboundMessages.id, inboundMessageId), eq(inboundMessages.userId, userId)));
       });
 
-      await step.run("send-failure-notice", async () => {
-        const waId = await getWaId(userId);
-        if (!waId) return { status: "skipped" as const };
-        return sendText(waId, await appendPendingNotes(userId, FAILURE_REPLY));
-      });
+      await step.run("send-failure-notice", async () => sendText(userId, await appendPendingNotes(userId, FAILURE_REPLY)));
     },
   },
   async ({ event, step }) => {
@@ -104,30 +96,48 @@ export const processMessage = inngest.createFunction(
             ne(inboundMessages.status, "done"),
           ),
         )
-        .returning({ raw: inboundMessages.raw, waMessageId: inboundMessages.waMessageId });
+        .returning({ raw: inboundMessages.raw, externalMessageId: inboundMessages.externalMessageId });
       if (!row) return null; // missing, or already done (duplicate event)
 
-      const [user] = await getDb()
-        .select({ waId: users.waId, timezone: users.timezone })
-        .from(users)
-        .where(eq(users.id, userId))
-        .limit(1);
+      // Rows from before Phase T hold the raw WhatsApp message, not { event, original }: skip them.
+      const parsed = inboundEventSchema.safeParse((row.raw as { event?: unknown } | null)?.event);
+      if (!parsed.success) {
+        await getDb()
+          .update(inboundMessages)
+          .set({ status: "ignored", error: "raw has no normalized event" })
+          .where(and(eq(inboundMessages.id, inboundMessageId), eq(inboundMessages.userId, userId)));
+        return { ignored: true as const };
+      }
+
+      const [user] = await getDb().select({ timezone: users.timezone }).from(users).where(eq(users.id, userId)).limit(1);
       if (!user) throw new Error("User row missing for inbound message");
 
-      const parsed = inboundMessageSchema.safeParse(row.raw);
-      const route: MessageRoute = parsed.success ? routeMessage(parsed.data) : { type: "unreadable" };
+      const event = parsed.data;
+      const route: MessageRoute = routeMessage(event);
+      const inbound: InboundAnswer = {
+        text: event.type === "text" ? event.text : undefined,
+        tap: event.tap,
+        replyToMessageId: event.replyToMessageId,
+      };
       return {
-        waId: user.waId,
+        ignored: false as const,
+        event,
         timezone: user.timezone || env.DEFAULT_TIMEZONE,
-        waMessageId: row.waMessageId,
-        type: parsed.success ? parsed.data.type : "unknown",
+        externalMessageId: row.externalMessageId,
+        type: event.type,
         route,
-        inbound: parsed.success
-          ? toInboundReply(parsed.data)
-          : { text: null, buttonId: null, buttonTitle: null, contextId: null, errorCodes: [] },
+        inbound,
       };
     });
     if (!loaded) return { skipped: true };
+    if (loaded.ignored) return { ignored: true };
+
+    // Telegram: answer the tap (stop the button spinner), remove the old keyboard, show "typing…".
+    const channel = getChannel();
+    if (channel.onProcessingStart) {
+      const event = loaded.event;
+      await step.run("processing-start", () => channel.onProcessingStart!(event));
+    }
 
     const { timezone, route: messageRoute } = loaded;
 
@@ -142,7 +152,7 @@ export const processMessage = inngest.createFunction(
     const transcription = voice?.status === "ok" ? voice.value : null;
     const transcript = transcription?.transcript ?? "";
 
-    const inbound = transcription ? { ...loaded.inbound, text: transcript } : loaded.inbound;
+    const inbound: InboundAnswer = transcription ? { ...loaded.inbound, text: transcript } : loaded.inbound;
     const text = (inbound.text ?? "").trim();
     const command =
       loaded.type === "text" ? parseCommand(text) : transcript ? parseCommand(spokenCommandText(transcript)) : null;
@@ -212,7 +222,7 @@ export const processMessage = inngest.createFunction(
     /** The daily AI limit is used up: save what we have, with no AI fields, and say so. */
     const saveRaw = async (source: IngestSource, note = ""): Promise<ReplyPlan> => {
       const draft = buildItemDraft(source, note, null);
-      await step.run("save-item", () => saveItem(userId, loaded.waMessageId, draft));
+      await step.run("save-item", () => saveItem(userId, loaded.externalMessageId, draft));
       return { reply: AI_LIMIT_REPLY };
     };
 
@@ -255,7 +265,7 @@ export const processMessage = inngest.createFunction(
           const { source, understanding } = read.value;
           const caption = messageRoute.caption;
           const draft = buildItemDraft(source, caption, understanding);
-          const { itemId } = await step.run("save-item", () => saveItem(userId, loaded.waMessageId, draft));
+          const { itemId } = await step.run("save-item", () => saveItem(userId, loaded.externalMessageId, draft));
           plan = {
             reply: formatSavedReply(draft, savedLeadFor(source.sourceType)),
             question: followUpQuestion({
@@ -326,7 +336,7 @@ export const processMessage = inngest.createFunction(
           const understanding = understood?.status === "ok" ? understood.value : null;
 
           const draft = buildItemDraft(source, note, understanding);
-          const { itemId } = await step.run("save-item", () => saveItem(userId, loaded.waMessageId, draft));
+          const { itemId } = await step.run("save-item", () => saveItem(userId, loaded.externalMessageId, draft));
           if (aiLimited) {
             plan = { reply: AI_LIMIT_REPLY };
           } else {
@@ -374,11 +384,11 @@ export const processMessage = inngest.createFunction(
       return notes.length > 0 ? notes.join("\n\n") : null;
     });
 
-    const sent = replyText ? await step.run("send-reply", () => sendText(loaded.waId, replyText)) : null;
+    const sent = replyText ? await step.run("send-reply", () => sendText(userId, replyText)) : null;
 
     // The question goes after the text ("✅ Saved" first), as its own message.
     const question = final.question;
-    const asked = question ? await step.run("ask-question", () => askQuestion(userId, loaded.waId, question)) : null;
+    const asked = question ? await step.run("ask-question", () => askQuestion(userId, question)) : null;
 
     // After the reply, so "📅 Added" arrives after the command's own answer.
     if (final.reminderCreatedId) {

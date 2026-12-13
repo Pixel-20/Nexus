@@ -49,7 +49,7 @@ function question(overrides: Partial<Question> = {}): Question {
     ],
     context: { inboundMessageId: "inbound-1", itemId: "item-1" },
     status: "open",
-    waMessageIds: ["wamid.Q"],
+    outboundMessageIds: ["wamid.Q"],
     rounds: 1,
     expiresAt: "2026-12-13T11:00:00.000Z",
     createdAt: "2026-12-13T09:00:00.000Z",

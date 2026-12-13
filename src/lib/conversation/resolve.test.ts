@@ -58,7 +58,7 @@ function datePick(rounds = 1): Question {
       },
     },
     status: "open",
-    waMessageIds: ["wamid.Q"],
+    outboundMessageIds: ["wamid.Q"],
     rounds,
     expiresAt: "2026-12-13T12:00:00.000Z",
     createdAt: "2026-12-13T10:00:00.000Z",

@@ -1,7 +1,11 @@
 import { AiQuotaExhaustedError } from "@/lib/ai/rate-limit";
-import { downloadMedia, MediaDownloadError, type MediaFile, MediaTooLargeError, TOO_BIG_REPLY } from "@/lib/whatsapp/media";
+import { getChannel } from "@/lib/channels";
+import { MediaDownloadError, type MediaFile, MediaTooLargeError, TOO_BIG_REPLY } from "@/lib/channels/media";
 
-export const MEDIA_UNAVAILABLE_REPLY = "I couldn't download that file from WhatsApp — please send it again.";
+/** "I couldn't download that file from WhatsApp — please send it again." (the active channel's name). */
+export function mediaUnavailableReply(channelLabel: string = getChannel().label): string {
+  return `I couldn't download that file from ${channelLabel} — please send it again.`;
+}
 
 /** A media step's result. Plain JSON (an Inngest step result): bytes never leave the step. */
 export type MediaStepResult<T> =
@@ -18,10 +22,10 @@ export type MediaStepResult<T> =
  * (4xx) become a result to reply with; anything transient throws, so the step
  * retries. The daily AI limit becomes { status: "ai_quota" }.
  */
-export async function withMedia<T>(mediaId: string, read: (file: MediaFile) => Promise<T>): Promise<MediaStepResult<T>> {
+export async function withMedia<T>(mediaRef: string, read: (file: MediaFile) => Promise<T>): Promise<MediaStepResult<T>> {
   let file: MediaFile;
   try {
-    file = await downloadMedia(mediaId);
+    file = await getChannel().downloadMedia(mediaRef);
   } catch (err) {
     if (err instanceof MediaTooLargeError) {
       console.info("[media] refused: too large", { bytes: err.fileSize });
@@ -43,5 +47,5 @@ export async function withMedia<T>(mediaId: string, read: (file: MediaFile) => P
 
 /** The reply for a media step that didn't produce a value. */
 export function mediaFailureReply(result: { status: "too_big" | "unavailable" }): string {
-  return result.status === "too_big" ? TOO_BIG_REPLY : MEDIA_UNAVAILABLE_REPLY;
+  return result.status === "too_big" ? TOO_BIG_REPLY : mediaUnavailableReply();
 }

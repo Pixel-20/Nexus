@@ -5,7 +5,7 @@ import { formatReminderTime } from "@/lib/calendar/event";
 import { connectUrl } from "@/lib/calendar/oauth";
 import { getDb } from "@/lib/db/client";
 import { googleConnections, reminders } from "@/lib/db/schema";
-import { appendPendingNotes, sendTextToUser } from "@/lib/whatsapp/client";
+import { appendPendingNotes, sendTextToUser } from "@/lib/messaging/send";
 import { inngest, reminderCreated } from "../client";
 import { calendarNotConnectedReply, deserializeReminder, scheduleReminder, serializeReminder } from "./calendar-shared";
 

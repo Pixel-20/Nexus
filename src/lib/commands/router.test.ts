@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { connectCalendarReply, HELP_TEXT, parseCommand } from "./router";
+import { connectCalendarReply, HELP_TEXT, helpText, parseCommand, startText, WELCOME_LINE } from "./router";
 
 describe("parseCommand", () => {
   it("matches commands case-insensitively after trimming", () => {
@@ -31,10 +31,68 @@ describe("connectCalendarReply", () => {
   });
 });
 
-describe("HELP_TEXT", () => {
-  it("explains how to answer questions", () => {
-    expect(HELP_TEXT).toContain(
-      "Tap a button or reply with a number to answer my questions · skip — drop my question · remind — add the last date I found",
+const QUESTION_HELP = ["When I ask you a question:", "• tap a button, or reply with its number", "• reply skip to ignore it"];
+
+describe("helpText", () => {
+  it("Telegram lists the bot commands, then how to answer questions", () => {
+    expect(helpText("telegram")).toBe(
+      [
+        "Commands:",
+        "• /connect_calendar — link your Google Calendar",
+        "• /calendar_status — show which account is linked",
+        "• /disconnect_calendar — unlink it",
+        "• /test_reminder — add a test event 3 minutes from now",
+        "• /remind — add the last date I found to your calendar",
+        "• /help — this list",
+        "",
+        ...QUESTION_HELP,
+      ].join("\n"),
     );
+  });
+
+  it("WhatsApp lists the same commands as plain words", () => {
+    expect(helpText("whatsapp")).toBe(HELP_TEXT);
+    expect(HELP_TEXT).toBe(
+      [
+        "Commands:",
+        "• connect calendar — link your Google Calendar",
+        "• calendar status — show which account is linked",
+        "• disconnect calendar — unlink it",
+        "• test reminder — add a test event 3 minutes from now",
+        "• remind — add the last date I found to your calendar",
+        "• help — this list",
+        "",
+        ...QUESTION_HELP,
+      ].join("\n"),
+    );
+  });
+
+  it("every listed WhatsApp command parses as a command", () => {
+    const listed = HELP_TEXT.split("\n")
+      .filter((line) => line.includes(" — "))
+      .map((line) => line.slice(2, line.indexOf(" — ")));
+    expect(listed).toHaveLength(6);
+    for (const words of listed) expect(parseCommand(words)).not.toBeNull();
+  });
+
+  it("has no greeting line (that's only for /start)", () => {
+    expect(HELP_TEXT).not.toContain(WELCOME_LINE);
+    expect(helpText("telegram")).not.toContain(WELCOME_LINE);
+  });
+});
+
+describe("startText", () => {
+  it("puts the greeting on top of the help list", () => {
+    expect(WELCOME_LINE).toBe(
+      "Hi! Send me notes, links, photos, PDFs or voice notes — I'll save them and remind you of dates.",
+    );
+    expect(startText("telegram")).toBe(`${WELCOME_LINE}\n\n${helpText("telegram")}`);
+    expect(startText("whatsapp")).toBe(`${WELCOME_LINE}\n\n${HELP_TEXT}`);
+  });
+
+  it("only the normalized /start is the start command, not the word 'start'", () => {
+    expect(parseCommand("/start")).toBe("start");
+    expect(parseCommand("start")).toBeNull();
+    expect(parseCommand("help")).toBe("help");
   });
 });

@@ -3,7 +3,7 @@ import { NonRetriableError } from "inngest";
 import { CalendarDisconnectedError } from "@/lib/calendar/client";
 import { getDb } from "@/lib/db/client";
 import { googleConnections, reminders } from "@/lib/db/schema";
-import { appendPendingNotes, sendTextToUser } from "@/lib/whatsapp/client";
+import { appendPendingNotes, sendTextToUser } from "@/lib/messaging/send";
 import { calendarConnected, inngest } from "../client";
 import { deserializeReminder, scheduleReminder, serializeReminder } from "./calendar-shared";
 

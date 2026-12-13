@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  compactButtonId,
   decodeButtonId,
   encodeButtonId,
   FREE_TEXT_SUFFIX,
@@ -43,21 +44,32 @@ describe("button ids", () => {
     expect(decodeButtonId(id)).toEqual({ questionId: Q_ID, optionId: "yes" });
   });
 
+  it("compacts to '<32 hex>:<optionId>' (≤ 64 bytes) and decodes both forms to the same question", () => {
+    const compact = compactButtonId(encodeButtonId(Q_ID, "yes"));
+    expect(compact).toBe(`${Q_ID.replace(/-/g, "")}:yes`);
+    expect(Buffer.byteLength(compact)).toBeLessThanOrEqual(64);
+    expect(decodeButtonId(compact)).toEqual({ questionId: Q_ID, optionId: "yes" });
+    expect(decodeButtonId(compact.toUpperCase().replace(":YES", ":yes"))).toEqual({ questionId: Q_ID, optionId: "yes" });
+    expect(matchAnswer(yesNo, { tap: { data: compact } })).toEqual({ type: "option", optionId: "yes", method: "button" });
+    // Ids that aren't "<uuid>:…" are left as they are.
+    expect(compactButtonId("q:yes")).toBe("q:yes");
+  });
+
   it("rejects malformed ids", () => {
     for (const id of [null, undefined, "", "yes", ":yes", `${Q_ID}:`]) expect(decodeButtonId(id)).toBeNull();
   });
 
   it("accepts a tap only for THIS question and one of its options", () => {
-    expect(matchAnswer(yesNo, { buttonId: encodeButtonId(Q_ID, "no") })).toEqual({
+    expect(matchAnswer(yesNo, { tap: { data: encodeButtonId(Q_ID, "no") } })).toEqual({
       type: "option",
       optionId: "no",
       method: "button",
     });
     // Another question (e.g. another user's, or an older one of this user's).
-    expect(matchAnswer(yesNo, { buttonId: encodeButtonId(OTHER_Q_ID, "yes") })).toEqual({ type: "wrong_question" });
+    expect(matchAnswer(yesNo, { tap: { data: encodeButtonId(OTHER_Q_ID, "yes") } })).toEqual({ type: "wrong_question" });
     // Right question, option it doesn't have.
-    expect(matchAnswer(yesNo, { buttonId: encodeButtonId(Q_ID, "search") })).toEqual({ type: "wrong_question" });
-    expect(matchAnswer(yesNo, { buttonId: "garbage" })).toEqual({ type: "wrong_question" });
+    expect(matchAnswer(yesNo, { tap: { data: encodeButtonId(Q_ID, "search") } })).toEqual({ type: "wrong_question" });
+    expect(matchAnswer(yesNo, { tap: { data: "garbage" } })).toEqual({ type: "wrong_question" });
   });
 });
 

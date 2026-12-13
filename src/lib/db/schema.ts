@@ -10,6 +10,7 @@ import {
   primaryKey,
   text,
   timestamp,
+  unique,
   uniqueIndex,
   uuid,
   vector,
@@ -48,20 +49,27 @@ export const itemStatusEnum = pgEnum("item_status", ["active", "archived"]);
 export const reminderStatusEnum = pgEnum("reminder_status", ["pending_calendar", "scheduled", "failed", "cancelled"]);
 export const questionKindEnum = pgEnum("question_kind", ["intent_unclear", "offer_reminder", "date_pick", "link_note", "voice_check"]);
 export const questionStatusEnum = pgEnum("question_status", ["open", "answered", "superseded", "expired", "cancelled"]);
+export const channelEnum = pgEnum("channel", ["whatsapp", "telegram"]);
 export const googleConnectionStatusEnum = pgEnum("google_connection_status", ["active", "revoked"]);
 
 // ---------- tables ----------
 
-export const users = pgTable("users", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  waId: text("wa_id").notNull().unique(),
-  displayName: text("display_name"),
-  timezone: text("timezone").notNull().default("Asia/Kolkata"),
-  lastInboundAt: tstz("last_inbound_at"),
-  /** The last numbered list shown to the user, so "2" can mean its second entry. */
-  lastList: jsonb("last_list").$type<LastList | null>(),
-  createdAt: createdAt(),
-});
+export const users = pgTable(
+  "users",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** Identity = (channel, external_id): a WhatsApp wa_id or a Telegram user id. */
+    channel: channelEnum("channel").notNull().default("whatsapp"),
+    externalId: text("external_id").notNull(),
+    displayName: text("display_name"),
+    timezone: text("timezone").notNull().default("Asia/Kolkata"),
+    lastInboundAt: tstz("last_inbound_at"),
+    /** The last numbered list shown to the user, so "2" can mean its second entry. */
+    lastList: jsonb("last_list").$type<LastList | null>(),
+    createdAt: createdAt(),
+  },
+  (t) => [unique("users_channel_external_id_unique").on(t.channel, t.externalId)],
+);
 
 export type LastList = { type: string; ids: string[]; shownAt: string };
 
@@ -69,7 +77,8 @@ export const inboundMessages = pgTable(
   "inbound_messages",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    waMessageId: text("wa_message_id").notNull().unique(), // idempotency key
+    /** Idempotency key, globally unique: WhatsApp wamid, Telegram "tg:…". */
+    externalMessageId: text("external_message_id").notNull().unique(),
     userId: uuid("user_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
@@ -102,7 +111,7 @@ export const items = pgTable(
     entities: jsonb("entities").$type<unknown[]>().notNull().default([]),
     actionItems: jsonb("action_items").$type<string[]>().notNull().default([]),
     suggestedReminder: jsonb("suggested_reminder").$type<SuggestedReminder | null>(),
-    waMessageId: text("wa_message_id"),
+    externalMessageId: text("external_message_id"),
     status: itemStatusEnum("status").notNull().default("active"),
     surfaceCount: integer("surface_count").notNull().default(0),
     lastSurfacedAt: tstz("last_surfaced_at"),
@@ -199,8 +208,8 @@ export const conversationQuestions = pgTable(
     options: jsonb("options").$type<QuestionOption[]>().notNull().default([]),
     context: jsonb("context").$type<Record<string, unknown>>().notNull().default({}),
     status: questionStatusEnum("status").notNull().default("open"),
-    /** Ids of the outbound WhatsApp messages that asked it (for swipe-replies and taps). */
-    waMessageIds: text("wa_message_ids").array().notNull().default(sql`'{}'::text[]`),
+    /** Ids of the outbound messages that asked it (for swipe-replies and taps). */
+    outboundMessageIds: text("outbound_message_ids").array().notNull().default(sql`'{}'::text[]`),
     rounds: integer("rounds").notNull().default(1),
     expiresAt: tstz("expires_at").notNull(),
     createdAt: createdAt(),

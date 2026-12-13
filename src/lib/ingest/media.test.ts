@@ -1,14 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({ downloadMedia: vi.fn() }));
-vi.mock("@/lib/whatsapp/media", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/whatsapp/media")>()),
-  downloadMedia: mocks.downloadMedia,
-}));
+vi.mock("@/lib/channels", () => ({ getChannel: () => ({ label: "WhatsApp", downloadMedia: mocks.downloadMedia }) }));
 vi.mock("@/lib/env", () => ({ env: {} }));
 
-const { MEDIA_UNAVAILABLE_REPLY, mediaFailureReply, withMedia } = await import("./media");
-const { MediaDownloadError, MediaTooLargeError, TOO_BIG_REPLY } = await import("@/lib/whatsapp/media");
+const { mediaFailureReply, mediaUnavailableReply, withMedia } = await import("./media");
+const { MediaDownloadError, MediaTooLargeError, TOO_BIG_REPLY } = await import("@/lib/channels/media");
 
 beforeEach(() => {
   mocks.downloadMedia.mockReset();
@@ -37,7 +34,8 @@ describe("withMedia", () => {
   it("turns a permanent download failure into a reply", async () => {
     mocks.downloadMedia.mockRejectedValue(new MediaDownloadError("metadata", 404, 100, "not found"));
     expect(await withMedia("m1", vi.fn())).toEqual({ status: "unavailable" });
-    expect(mediaFailureReply({ status: "unavailable" })).toBe(MEDIA_UNAVAILABLE_REPLY);
+    expect(mediaFailureReply({ status: "unavailable" })).toBe("I couldn't download that file from WhatsApp — please send it again.");
+    expect(mediaUnavailableReply("Telegram")).toBe("I couldn't download that file from Telegram — please send it again.");
   });
 
   it("throws transient failures so the step retries", async () => {

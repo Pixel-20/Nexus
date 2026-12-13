@@ -24,14 +24,30 @@ export function parseAllowedWaIds(raw: string): string[] {
   return [...new Set(ids)];
 }
 
-const allowedWaIds = z.string().transform((raw, ctx) => {
-  try {
-    return parseAllowedWaIds(raw);
-  } catch (e) {
-    ctx.addIssue({ code: "custom", message: (e as Error).message });
-    return z.NEVER;
-  }
-});
+/** "123456789, 987654321" -> ["123456789", "987654321"]. Telegram user ids: digits only. */
+export function parseAllowedTelegramIds(raw: string): string[] {
+  const ids = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (ids.length === 0) throw new Error("must contain at least one Telegram user id");
+  if (!ids.every((id) => DIGITS_ONLY.test(id))) throw new Error("every entry must be a numeric Telegram user id");
+  return [...new Set(ids)];
+}
+
+function idList(parse: (raw: string) => string[]) {
+  return z.string().transform((raw, ctx) => {
+    try {
+      return parse(raw);
+    } catch (e) {
+      ctx.addIssue({ code: "custom", message: (e as Error).message });
+      return z.NEVER;
+    }
+  });
+}
+
+/** Telegram's rule for setWebhook's secret_token: 1-256 chars of A-Z a-z 0-9 _ -. */
+const TELEGRAM_SECRET = /^[A-Za-z0-9_-]{1,256}$/;
 
 const encryptionKey = z.string().refine(
   (s) => BASE64.test(s) && s.length % 4 === 0 && Buffer.from(s, "base64").length === 32,
@@ -42,18 +58,31 @@ const booleanString = z.enum(["true", "false"]).transform((v) => v === "true");
 
 const required = z.string().min(1);
 
+export const CHANNELS = ["whatsapp", "telegram"] as const;
+
 const baseSchema = z.object({
   APP_URL: z.url(),
-  ALLOWED_WA_IDS: allowedWaIds,
+  /** The one active messaging platform. */
+  CHANNEL: z.enum(CHANNELS).default("whatsapp"),
   DEFAULT_TIMEZONE: required.default("Asia/Kolkata"),
 
   DATABASE_URL: required,
 
-  WHATSAPP_TOKEN: required,
-  WHATSAPP_PHONE_NUMBER_ID: required,
-  WHATSAPP_APP_SECRET: required,
-  WHATSAPP_VERIFY_TOKEN: required,
+  // Required only when CHANNEL=whatsapp (see CHANNEL_VARS).
+  ALLOWED_WA_IDS: idList(parseAllowedWaIds).optional(),
+  WHATSAPP_TOKEN: required.optional(),
+  WHATSAPP_PHONE_NUMBER_ID: required.optional(),
+  WHATSAPP_APP_SECRET: required.optional(),
+  WHATSAPP_VERIFY_TOKEN: required.optional(),
   GRAPH_API_VERSION: required.default("v23.0"),
+
+  // Required only when CHANNEL=telegram.
+  TELEGRAM_BOT_TOKEN: required.optional(),
+  TELEGRAM_WEBHOOK_SECRET: z
+    .string()
+    .regex(TELEGRAM_SECRET, { message: "must be 1-256 characters of A-Z a-z 0-9 _ -" })
+    .optional(),
+  ALLOWED_TELEGRAM_IDS: idList(parseAllowedTelegramIds).optional(),
 
   GEMINI_API_KEY: required,
   MODEL_FAST: required,
@@ -74,33 +103,44 @@ const baseSchema = z.object({
   INNGEST_SIGNING_KEY: required.optional(),
 });
 
+/** Variables each channel needs; the other channel's are optional. */
+export const CHANNEL_VARS = {
+  whatsapp: ["ALLOWED_WA_IDS", "WHATSAPP_TOKEN", "WHATSAPP_PHONE_NUMBER_ID", "WHATSAPP_APP_SECRET", "WHATSAPP_VERIFY_TOKEN"],
+  telegram: ["TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET", "ALLOWED_TELEGRAM_IDS"],
+} as const satisfies Record<(typeof CHANNELS)[number], readonly (keyof z.input<typeof baseSchema>)[]>;
+
 export const envSchema = baseSchema.transform((e) => ({ ...e, MODEL_SMART: e.MODEL_SMART ?? e.MODEL_FAST }));
 
 export type Env = z.output<typeof envSchema>;
+export type ChannelName = Env["CHANNEL"];
 
 type Source = Record<string, string | undefined>;
 
 /** Pure parser (used directly by tests). Empty strings count as missing. */
 export function parseEnv(source: Source): Env {
+  const keys = Object.keys(baseSchema.shape);
   const cleaned: Source = {};
-  for (const key of Object.keys(baseSchema.shape)) {
+  for (const key of keys) {
     const value = source[key]?.trim();
     cleaned[key] = value ? value : undefined;
   }
 
   const result = envSchema.safeParse(cleaned);
-  if (result.success) return result.data;
+  // The active channel's variables are required (checked here, so one error lists everything missing).
+  const channel = CHANNELS.find((c) => c === (cleaned.CHANNEL ?? "whatsapp"));
+  const missingForChannel = channel ? CHANNEL_VARS[channel].filter((key) => cleaned[key] === undefined) : [];
+  if (result.success && missingForChannel.length === 0) return result.data;
 
-  const missing: string[] = [];
+  const missing = new Set<string>(missingForChannel);
   const invalid: string[] = [];
-  for (const issue of result.error.issues) {
+  for (const issue of result.error?.issues ?? []) {
     const key = String(issue.path[0]);
-    if (cleaned[key] === undefined) missing.push(key);
+    if (cleaned[key] === undefined) missing.add(key);
     else invalid.push(`${key}: ${issue.message}`);
   }
 
   const lines = ["Invalid server environment."];
-  if (missing.length) lines.push(`Missing: ${[...new Set(missing)].join(", ")}`);
+  if (missing.size) lines.push(`Missing: ${keys.filter((k) => missing.has(k)).join(", ")}`);
   if (invalid.length) lines.push(`Invalid:\n  - ${invalid.join("\n  - ")}`);
   throw new Error(lines.join("\n"));
 }

@@ -1,3 +1,30 @@
+# Nexus
+
+Personal memory assistant on Telegram or WhatsApp. See CLAUDE.md for the design.
+
+## Switching channels
+
+One channel is active at a time, chosen by `CHANNEL` in the env (`.env.local` locally, Vercel project settings in production). Only the active channel's variables are required; the other channel's webhook returns 404.
+
+**Telegram** (`CHANNEL=telegram`):
+
+```
+CHANNEL=telegram
+TELEGRAM_BOT_TOKEN=<from @BotFather>
+TELEGRAM_WEBHOOK_SECRET=<1-256 chars of A-Z a-z 0-9 _ ->
+ALLOWED_TELEGRAM_IDS=<your numeric Telegram user id, comma-separated for more>
+```
+
+1. Send `/start` to the bot, then `npx tsx scripts/telegram.ts my-id` to get your id (this removes the webhook).
+2. Deploy with the variables above, then `npx tsx scripts/telegram.ts set-webhook` (uses `APP_URL`) and `npx tsx scripts/telegram.ts commands`.
+3. `npx tsx scripts/telegram.ts info` shows the webhook URL, pending updates and the last delivery error.
+
+**WhatsApp** (`CHANNEL=whatsapp`, the default): set `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN` and `ALLOWED_WA_IDS`; the Meta webhook points at `APP_URL/api/whatsapp/webhook`.
+
+Users are stored per channel (`users.channel` + `external_id`), so switching starts a fresh user on the new channel; the old channel's data stays in the database. The 24-hour reply window (pending notes) applies to WhatsApp only.
+
+---
+
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
 ## Getting Started

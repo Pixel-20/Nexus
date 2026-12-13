@@ -1,5 +1,15 @@
 import { z } from "zod";
 import { env } from "@/lib/env";
+import {
+  MAX_MEDIA_BYTES,
+  MediaDownloadError,
+  type MediaFile,
+  MediaTooLargeError,
+  readCapped,
+} from "@/lib/channels/media";
+import { requireVar } from "@/lib/channels/require-var";
+
+export { MAX_MEDIA_BYTES, MediaDownloadError, type MediaFile, MediaTooLargeError, TOO_BIG_REPLY } from "@/lib/channels/media";
 
 /**
  * Downloads media a user sent on WhatsApp (Graph API "Retrieve media URL" +
@@ -11,9 +21,6 @@ const GRAPH_BASE_URL = "https://graph.facebook.com";
 const METADATA_TIMEOUT_MS = 15_000;
 const DOWNLOAD_TIMEOUT_MS = 45_000;
 
-export const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
-export const TOO_BIG_REPLY = "That file is too big (max 20 MB)";
-
 /** Meta media ids are opaque but plain: digits/letters. Anything else is refused before it reaches a URL path. */
 const MEDIA_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -23,39 +30,8 @@ const metadataSchema = z.looseObject({
   file_size: z.coerce.number().int().nonnegative().optional(),
 });
 
-export type MediaFile = { data: Buffer; mimeType: string; fileSize: number };
-
-/** The file is over MAX_MEDIA_BYTES (by Meta's metadata or while downloading). */
-export class MediaTooLargeError extends Error {
-  constructor(readonly fileSize: number | null) {
-    super(`Media too large (${fileSize ?? "over limit"} bytes, max ${MAX_MEDIA_BYTES})`);
-    this.name = "MediaTooLargeError";
-  }
-}
-
-/**
- * A failed metadata or download request. Carries Meta's error code/message
- * and the HTTP status only — never the media URL or request headers.
- */
-export class MediaDownloadError extends Error {
-  constructor(
-    readonly stage: "metadata" | "download",
-    readonly httpStatus: number | null,
-    readonly code: number | undefined,
-    detail: string,
-  ) {
-    super(`WhatsApp media ${stage} failed (HTTP ${httpStatus ?? "none"}, code ${code ?? "unknown"}): ${detail}`);
-    this.name = "MediaDownloadError";
-  }
-
-  /** 4xx other than 429: the media is gone or not ours; retrying won't help. */
-  get permanent(): boolean {
-    return this.httpStatus !== null && this.httpStatus >= 400 && this.httpStatus < 500 && this.httpStatus !== 429;
-  }
-}
-
 function authHeaders(): Record<string, string> {
-  return { Authorization: `Bearer ${env.WHATSAPP_TOKEN}` };
+  return { Authorization: `Bearer ${requireVar(env.WHATSAPP_TOKEN, "WHATSAPP_TOKEN")}` };
 }
 
 async function graphError(stage: "metadata" | "download", res: Response): Promise<MediaDownloadError> {
@@ -64,25 +40,6 @@ async function graphError(stage: "metadata" | "download", res: Response): Promis
   const code = typeof error?.code === "number" ? error.code : undefined;
   const message = typeof error?.message === "string" ? error.message.slice(0, 300) : "no error message";
   return new MediaDownloadError(stage, res.status, code, message);
-}
-
-/** Reads a response body, stopping (and cancelling the request) once it passes `max` bytes. */
-async function readCapped(res: Response, max: number): Promise<Buffer> {
-  if (!res.body) return Buffer.from(await res.arrayBuffer());
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > max) {
-      await reader.cancel().catch(() => {});
-      throw new MediaTooLargeError(null);
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks);
 }
 
 /**
@@ -126,12 +83,6 @@ export async function downloadMedia(mediaId: string): Promise<MediaFile> {
     throw new MediaDownloadError("download", null, undefined, (err as Error)?.name ?? "network error");
   }
   if (!fileRes.ok) throw await graphError("download", fileRes);
-
-  const contentLength = Number(fileRes.headers.get("content-length"));
-  if (Number.isFinite(contentLength) && contentLength > MAX_MEDIA_BYTES) {
-    await fileRes.body?.cancel().catch(() => {});
-    throw new MediaTooLargeError(contentLength);
-  }
 
   const data = await readCapped(fileRes, MAX_MEDIA_BYTES);
   return { data, mimeType, fileSize: data.byteLength };
