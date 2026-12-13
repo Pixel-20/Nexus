@@ -41,15 +41,19 @@ export async function createConnectToken(userId: string, now: Date = new Date())
   return raw;
 }
 
-/** Returns the userId if the token is valid, without consuming it. */
-export async function peekConnectToken(raw: unknown, now: Date = new Date()): Promise<string | null> {
+/**
+ * Returns the userId if the token is valid, without consuming it. The clock is
+ * read after the query (not as a default parameter), so a Server Component
+ * never reads the time before its uncached data.
+ */
+export async function peekConnectToken(raw: unknown, now?: Date): Promise<string | null> {
   if (!isWellFormedConnectToken(raw)) return null;
   const [row] = await getDb()
     .select({ userId: connectTokens.userId, usedAt: connectTokens.usedAt, expiresAt: connectTokens.expiresAt })
     .from(connectTokens)
     .where(eq(connectTokens.tokenHash, hashConnectToken(raw)))
     .limit(1);
-  return row && isConnectTokenUsable(row, now) ? row.userId : null;
+  return row && isConnectTokenUsable(row, now ?? new Date()) ? row.userId : null;
 }
 
 /** Atomically marks the token used. Returns the userId, or null if invalid, used or expired. */

@@ -1,11 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
-
-const { generateJson } = vi.hoisted(() => ({ generateJson: vi.fn() }));
-vi.mock("@/lib/env", () => ({ env: { MODEL_FAST: "fast" } }));
-vi.mock("./gemini", () => ({ generateJson }));
-
+import { describe, expect, it } from "vitest";
 import {
-  classifyIntent,
   intentSchema,
   MAX_ASK_INTENT_CHARS,
   MIN_CONFIDENCE,
@@ -90,22 +84,5 @@ describe("shortcutIntent", () => {
     ]) {
       expect(shortcutIntent(text), JSON.stringify(text)).toBeNull();
     }
-  });
-});
-
-describe("classifyIntent", () => {
-  it("answers obvious messages without a model call", async () => {
-    await expect(classifyIntent("thanks!")).resolves.toEqual({
-      intent: "smalltalk",
-      raw: { intent: "smalltalk", confidence: 1, alternative: "save_note" },
-    });
-    await expect(classifyIntent("remind me to pay rent on the 5th")).resolves.toMatchObject({ intent: "reminder" });
-    expect(generateJson).not.toHaveBeenCalled();
-  });
-
-  it("calls the classifier for the rest", async () => {
-    generateJson.mockResolvedValueOnce({ intent: "save_note", confidence: 0.9, alternative: "question" });
-    await expect(classifyIntent("dentist thursday 5pm")).resolves.toMatchObject({ intent: "save_note" });
-    expect(generateJson).toHaveBeenCalledTimes(1);
   });
 });

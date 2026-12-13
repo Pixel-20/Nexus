@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { localDate } from "@/lib/calendar/event";
-import { contentKindEnum, priorityEnum, type SuggestedReminder } from "@/lib/db/schema";
+import { contentKindEnum, MAX_SUGGESTED_REMINDERS, priorityEnum, type SuggestedReminder } from "@/lib/db/schema";
 import { env } from "@/lib/env";
-import { applyDateGuards, upcomingDays } from "./date-guards";
+import { applyDateGuards, type DateOption, upcomingDays } from "./date-guards";
 import { generateJson } from "./gemini";
 import { clampWords, fenceData, formatNowForPrompt, trimTitle, trimToSentence } from "./prompt";
 
@@ -17,6 +17,8 @@ export const MAX_SUMMARY_WORDS = 90;
 export const MAX_TOPIC_WORDS = 3;
 export const MAX_ENTITIES = 10;
 export const MAX_ACTION_ITEMS = 5;
+/** At most this many dates per item (clear and ambiguous together). */
+export const MAX_DATES = MAX_SUGGESTED_REMINDERS;
 export const MIN_DATE_OPTIONS = 2;
 export const MAX_DATE_OPTIONS = 3;
 export const MAX_DATE_QUESTION_CHARS = 200;
@@ -61,25 +63,33 @@ export const understandingSchema = z.object({
     .array(z.string().trim().min(1))
     .meta({ maxItems: MAX_ACTION_ITEMS })
     .transform((a) => a.slice(0, MAX_ACTION_ITEMS)),
-  suggested_reminder: z
-    .object({
-      title: z.string().trim().min(1),
-      startAt: isoWithOffset,
-      allDay: z.boolean(),
-    })
-    .nullable(),
-  date_question: z
-    .object({
-      question: z.string().trim().min(1).describe("One short question asking which date/time is meant"),
-      options: z
-        .array(z.object({ label: z.string().trim().min(1), startAt: isoWithOffset, allDay: z.boolean() }))
-        .meta({ minItems: MIN_DATE_OPTIONS, maxItems: MAX_DATE_OPTIONS }),
-    })
-    .nullable(),
+  suggested_reminders: z
+    .array(
+      z.object({
+        title: z.string().trim().min(1).describe("What happens on this date, in a few words, specific to it"),
+        startAt: isoWithOffset,
+        allDay: z.boolean(),
+      }),
+    )
+    .meta({ maxItems: MAX_DATES })
+    .describe("Every clear future date in the content, each with its own short title; [] if none"),
+  date_questions: z
+    .array(
+      z.object({
+        title: z.string().trim().min(1).describe("What happens on this date, in a few words, specific to it"),
+        question: z.string().trim().min(1).describe("One short question asking which date/time is meant"),
+        options: z
+          .array(z.object({ label: z.string().trim().min(1), startAt: isoWithOffset, allDay: z.boolean() }))
+          .meta({ minItems: MIN_DATE_OPTIONS, maxItems: MAX_DATE_OPTIONS }),
+      }),
+    )
+    .meta({ maxItems: MAX_DATES })
+    .describe("One entry per date that exists but is ambiguous; [] if none"),
 });
 
 export type Understanding = z.output<typeof understandingSchema>;
-export type DateQuestion = NonNullable<Understanding["date_question"]>;
+/** An ambiguous date: what it is for (title), the question, and 2–3 candidate dates. */
+export type DateQuestion = { title: string; question: string; options: DateOption[] };
 
 export type UnderstandContext = {
   now: Date;
@@ -93,9 +103,12 @@ export type UnderstandContext = {
   hint?: string | null;
 };
 
-/** The summary is about the user's content, never about Nexus (seen in testing: "the date needs clarification"). */
+/**
+ * The summary is about the user's content, never about Nexus (seen in testing: "the date needs clarification")
+ * and never about "the user" (seen: "The user needs to submit…"): it restates the content itself.
+ */
 export const SUMMARY_CONTENT_RULE =
-  "The summary describes the saved content for the user. Never mention missing information, ambiguity, clarification, reminders or what Nexus will do. Never add advice, opinions, encouragement or facts that are not in the content.";
+  "The summary describes the saved content for the user. Never mention missing information, ambiguity, clarification, reminders or what Nexus will do. Never add advice, opinions, encouragement or facts that are not in the content. Never write \"The user…\" or refer to the user at all: restate the content itself, e.g. \"Submit the major project research proposal on the 15th and go to the movies on the 18th.\"";
 
 /** Where the saved material is, for text content (fenced in the prompt). */
 export const TEXT_MATERIAL_RULE =
@@ -129,8 +142,8 @@ Rules:
 - priority: high for deadlines, money (bills, payments, refunds), exams and interviews; medium for things to act on or revisit; low for general reading and reference.
 - entities: at most ${MAX_ENTITIES} notable names (person, org, place, product, tech, event, other).
 - action_items: at most ${MAX_ACTION_ITEMS} concrete things the user may need to do; [] if none.
-- suggested_reminder: fill it whenever the content or note names a specific future day or date for a plan, task, event or deadline, even with no time of day: "on Saturday", "tomorrow", "kal" (Hindi, when it means tomorrow), "next Monday", "20 Dec". A weekday means the next upcoming one. Exception: if today (see above) is that same weekday, it could mean today or a week later, so it is ambiguous: use date_question with both dates instead. title: the plan/task/event in a few words. startAt is ISO 8601 with the user's UTC offset (e.g. 2026-12-19T18:00:00+05:30). No time of day → allDay true and 00:00 local time that day. Leave it null only when no day or date is mentioned at all. Never invent a date that isn't there.
-- date_question: only when the content clearly has a deadline or event but its exact date or time is ambiguous — e.g. "the 5th" with no month, "at 8" with no am/pm, a weekday ("Friday", "next Friday") said on that same weekday. Then give one short question and ${MIN_DATE_OPTIONS} to ${MAX_DATE_OPTIONS} future candidate dates (label, startAt, allDay; same format as suggested_reminder), and set suggested_reminder to null. Otherwise null. Never use it when the date is clear or when there is no date at all.
+- suggested_reminders: every distinct future day or date the content or note names for a plan, task, event or deadline, at most ${MAX_DATES}, in the order they appear. Fill it even with no time of day: "on Saturday", "tomorrow", "kal" (Hindi, when it means tomorrow), "next Monday", "20 Dec". Each date gets its own title: what happens on that date in a few words, specific to it ("Submit research proposal", "Movies"), not the title of the whole message. A weekday means the next upcoming one. Exception: if today (see above) is that same weekday, it could mean today or a week later, so it is ambiguous: put it in date_questions with both dates instead. startAt is ISO 8601 with the user's UTC offset (e.g. 2026-12-19T18:00:00+05:30). No time of day → allDay true and 00:00 local time that day. [] when no day or date is mentioned at all. Never invent a date that isn't there, and never list the same date for the same thing twice.
+- date_questions: one entry for each deadline or event that clearly has a date whose exact day or time is ambiguous — e.g. "the 5th" with no month, "at 8" with no am/pm, a weekday ("Friday", "next Friday") said on that same weekday. Each entry: title (as in suggested_reminders), one short question, and ${MIN_DATE_OPTIONS} to ${MAX_DATE_OPTIONS} future candidate dates (label, startAt, allDay; same format as suggested_reminders). A date asked about here is not also in suggested_reminders. [] when every date is clear or there is no date. suggested_reminders and date_questions together hold at most ${MAX_DATES} dates.
 - If only partial information is available, describe only what is given; do not guess the rest.`;
 }
 
@@ -159,15 +172,11 @@ export function futureReminderOrNull(
 }
 
 /**
- * Keeps only future candidate dates (at most 3, distinct) and a question of
- * sane length. Fewer than 2 candidates left means there is nothing to choose
- * between: no question (and no date — never guess).
+ * Keeps only future candidate dates (at most 3, distinct) and a question and
+ * title of sane length. Fewer than 2 candidates left means there is nothing to
+ * choose between: no question (and no date — never guess).
  */
-export function cleanDateQuestion(
-  dq: Understanding["date_question"],
-  now: Date,
-  timezone: string,
-): Understanding["date_question"] {
+export function cleanDateQuestion(dq: DateQuestion | null, now: Date, timezone: string): DateQuestion | null {
   if (!dq) return null;
   const seen = new Set<string>();
   const options = dq.options
@@ -180,7 +189,12 @@ export function cleanDateQuestion(
     })
     .slice(0, MAX_DATE_OPTIONS);
   if (options.length < MIN_DATE_OPTIONS) return null;
-  return { question: trimTitle(dq.question, MAX_DATE_QUESTION_CHARS), options };
+  return { title: trimTitle(dq.title, MAX_TITLE_CHARS), question: trimTitle(dq.question, MAX_DATE_QUESTION_CHARS), options };
+}
+
+/** Same instant and all-day flag: the same date. */
+export function sameDate(a: Pick<SuggestedReminder, "startAt" | "allDay">, b: Pick<SuggestedReminder, "startAt" | "allDay">): boolean {
+  return new Date(a.startAt).getTime() === new Date(b.startAt).getTime() && a.allDay === b.allDay;
 }
 
 /** Extracts title, summary, topic, priority, entities and a possible reminder with MODEL_FAST. */
@@ -196,11 +210,12 @@ export async function understand(content: string, ctx: UnderstandContext): Promi
 }
 
 /**
- * Post-processing shared by every extraction (text, image, PDF): the
- * deterministic date guards (on `guardText`, the words the date came from)
- * may turn an ambiguous reminder into a date question; past dates are
- * dropped; a date question suppresses the suggested reminder; over-long
- * title/summary are trimmed. Extra fields on `result` pass through unchanged.
+ * Post-processing shared by every extraction (text, image, PDF, voice). Each
+ * date separately: the deterministic date guards (on `guardText`, the words
+ * the dates came from) may turn it into a date question; past dates are
+ * dropped, and so are repeated ones. At most MAX_DATES dates are kept, clear
+ * ones first. Over-long title/summary are trimmed. Extra fields on `result`
+ * pass through unchanged.
  */
 export function finishUnderstanding<T extends Understanding>(
   result: T,
@@ -208,25 +223,39 @@ export function finishUnderstanding<T extends Understanding>(
   label: string,
   guardText: string,
 ): T {
-  const guarded = applyDateGuards(
-    { text: guardText.slice(0, MAX_GUARD_TEXT_CHARS), suggestedReminder: result.suggested_reminder, dateQuestion: result.date_question },
-    ctx.now,
-    ctx.timezone,
-  );
-  if (guarded.guard) console.info("[understand] date guard applied", { label, guard: guarded.guard, asked: guarded.dateQuestion !== null });
+  const text = guardText.slice(0, MAX_GUARD_TEXT_CHARS);
+  const multipleDates = result.suggested_reminders.length + result.date_questions.length > 1;
 
-  const dateQuestion = cleanDateQuestion(guarded.dateQuestion, ctx.now, ctx.timezone);
-  // A date question means the date is not known: never also suggest one.
-  const reminder = dateQuestion ? null : futureReminderOrNull(guarded.suggestedReminder, ctx.now, ctx.timezone);
+  const reminders: SuggestedReminder[] = [];
+  const questions: DateQuestion[] = [];
+  for (const r of result.suggested_reminders) {
+    const guarded = applyDateGuards({ text, suggestedReminder: r, dateQuestion: null }, ctx.now, ctx.timezone, { multipleDates });
+    if (guarded.guard) console.info("[understand] date guard applied", { label, guard: guarded.guard, asked: guarded.dateQuestion !== null });
+    if (guarded.dateQuestion) questions.push({ title: r.title, ...guarded.dateQuestion });
+    else if (guarded.suggestedReminder) reminders.push(guarded.suggestedReminder);
+  }
+  questions.push(...result.date_questions);
+
+  const clear: SuggestedReminder[] = [];
+  for (const r of reminders) {
+    const future = futureReminderOrNull(r, ctx.now, ctx.timezone);
+    if (future && !clear.some((c) => sameDate(c, future) && c.title === future.title)) clear.push(future);
+  }
+  const kept = clear.slice(0, MAX_DATES).map((r) => ({
+    ...r,
+    title: trimTitleLogged(label, "suggested_reminders.title", r.title, MAX_TITLE_CHARS),
+  }));
+  const asked = questions
+    .map((q) => cleanDateQuestion(q, ctx.now, ctx.timezone))
+    .filter((q): q is DateQuestion => q !== null)
+    .slice(0, MAX_DATES - kept.length);
+
   return {
     ...result,
-    date_question: dateQuestion,
     title: trimTitleLogged(label, "title", result.title, MAX_TITLE_CHARS),
     summary: trimToSentenceLogged(label, "summary", result.summary, MAX_SUMMARY_WORDS),
-    suggested_reminder: reminder && {
-      ...reminder,
-      title: trimTitleLogged(label, "suggested_reminder.title", reminder.title, MAX_TITLE_CHARS),
-    },
+    suggested_reminders: kept,
+    date_questions: asked,
   };
 }
 

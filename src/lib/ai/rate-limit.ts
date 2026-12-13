@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { sql } from "drizzle-orm";
 import { RetryAfterError } from "inngest";
 import { getDb } from "@/lib/db/client";
@@ -171,6 +172,21 @@ export async function acquireAiSlot(model: string, options: SlotOptions = {}): P
   throw new RetryAfterError(`AI rate limit (${model}): minute full`, waitMs);
 }
 
+// ---------- counting calls (logs only) ----------
+
+const callCounter = new AsyncLocalStorage<{ calls: number }>();
+
+/**
+ * Runs `fn` and counts the model calls made inside it (every granted slot is
+ * one call, a validation retry included). For logs: "how many calls did this
+ * message cost". The result is plain JSON, so it can be a step result.
+ */
+export async function countAiCalls<T>(fn: () => Promise<T>): Promise<{ value: T; aiCalls: number }> {
+  const counter = { calls: 0 };
+  const value = await callCounter.run(counter, fn);
+  return { value, aiCalls: counter.calls };
+}
+
 // ---------- scripts: wait instead of throwing ----------
 
 let waitInProcess = false;
@@ -203,6 +219,8 @@ export async function withAiSlot<T>(
   for (let waits = 0; ; waits++) {
     try {
       await acquireAiSlot(model, options);
+      const counter = callCounter.getStore();
+      if (counter) counter.calls++;
       return await call();
     } catch (err) {
       if (!waitInProcess || !(err instanceof RetryAfterError) || waits >= MAX_SCRIPT_WAITS) throw err;

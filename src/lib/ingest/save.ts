@@ -32,7 +32,7 @@ export async function saveItem(userId: string, externalMessageId: string, draft:
       priority: draft.priority,
       entities: draft.entities,
       actionItems: draft.actionItems,
-      suggestedReminder: draft.suggestedReminder,
+      suggestedReminders: draft.suggestedReminders,
     })
     .returning({ id: items.id });
   return { itemId: row.id };

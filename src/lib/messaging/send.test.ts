@@ -66,6 +66,12 @@ describe("prepareButtons", () => {
     expect(prepareButtons([{ id: "a", title: "Search my whole memory now" }])).toEqual([{ id: "a", title: "Search my whole" }]);
   });
 
+  it("allows up to the channel's limit (Telegram: 8)", () => {
+    const eight = Array.from({ length: 8 }, (_, i) => ({ id: `o${i}`, title: `Option ${i}` }));
+    expect(prepareButtons(eight, 8)).toHaveLength(8);
+    expect(() => prepareButtons([...eight, { id: "o9", title: "Nine" }], 8)).toThrow();
+  });
+
   it("allows 1 to 3 buttons with unique titles", () => {
     expect(() => prepareButtons([])).toThrow();
     const four = ["a", "b", "c", "d"].map((id) => ({ id, title: id }));
@@ -213,6 +219,23 @@ describe("Telegram (CHANNEL=telegram)", () => {
       ],
     });
     expect(mocks.setQuestionMessageIds).toHaveBeenCalledWith(Q_ID, USER, ["4242:1"]);
+  });
+
+  it("shows 4 options (Add all / 1 only / 2 only / No thanks) as 4 buttons, one per row", async () => {
+    env.CHANNEL = "telegram";
+    const labels = ["Add all", "1 only", "2 only", "No thanks"];
+    mocks.openQuestion.mockResolvedValue(question(labels.map((label, i) => ({ id: ["yes", "r1", "r2", "no"][i], label }))));
+    recipient(60_000, TG, "telegram");
+    await askQuestion(USER, spec);
+    const keyboard = (sentBodies[0].reply_markup as { inline_keyboard: { text: string }[][] }).inline_keyboard;
+    expect(keyboard.map((row) => row.map((b) => b.text))).toEqual(labels.map((l) => [l]));
+  });
+
+  it("(WhatsApp) sendText can drop, not queue, a message only worth sending now", async () => {
+    recipient(24 * 60 * 60 * 1000);
+    expect(await sendText(USER, "⏳ busy", { queueIfClosed: false })).toEqual({ status: "dropped", reason: "reply_window_closed" });
+    expect(fake.ops.some((o) => o.kind === "insert")).toBe(false);
+    expect(mocks.fetch).not.toHaveBeenCalled();
   });
 
   it("refuses a user from the other channel, and Telegram ids not on ALLOWED_TELEGRAM_IDS", async () => {

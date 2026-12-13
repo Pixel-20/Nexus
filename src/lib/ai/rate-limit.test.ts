@@ -9,6 +9,7 @@ vi.mock("@/lib/env", () => ({ env: { GEMINI_RPM: 12, GEMINI_RPD: 450 } }));
 const {
   acquireAiSlot,
   AiQuotaExhaustedError,
+  countAiCalls,
   dbRateWindowStore,
   decideSlot,
   defaultLimits,
@@ -295,5 +296,37 @@ describe("guardQuota / orNullOnQuota", () => {
         throw new AiQuotaExhaustedError("m");
       }),
     ).resolves.toBeNull();
+  });
+});
+
+describe("countAiCalls", () => {
+  it("counts every granted call inside it (for the per-message log), not refused ones", async () => {
+    const { store } = memoryStore();
+    const now = at("2026-12-13T10:00:00Z");
+    const limits = { rpm: 2, rpd: 450 };
+    const call = () => withAiSlot("m", async () => "ok", { store, limits, now, random: noJitter });
+
+    const result = await countAiCalls(async () => {
+      await call();
+      await call();
+      return "done";
+    });
+    expect(result).toEqual({ value: "done", aiCalls: 2 });
+
+    // The minute is now full: a refused slot is not a call.
+    const refused = await countAiCalls(async () => guardQuota(() => call()).catch(() => "refused"));
+    expect(refused).toEqual({ value: "refused", aiCalls: 0 });
+  });
+
+  it("calls outside it are not counted, and nested counts stay separate", async () => {
+    const { store } = memoryStore();
+    const opts = { store, limits: LIMITS, now: at("2026-12-13T10:00:00Z"), random: noJitter };
+    await withAiSlot("m", async () => 1, opts);
+    const outer = await countAiCalls(async () => {
+      await withAiSlot("m", async () => 1, opts);
+      return countAiCalls(() => withAiSlot("m", async () => 1, opts));
+    });
+    expect(outer.aiCalls).toBe(1);
+    expect(outer.value.aiCalls).toBe(1);
   });
 });

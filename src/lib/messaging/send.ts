@@ -29,7 +29,9 @@ export const MAX_PENDING_NOTES_PER_REPLY = 3;
 
 export type SendResult =
   | { status: "sent"; messageIds: string[] }
-  | { status: "queued"; pendingNoteId: string; reason: "reply_window_closed" };
+  | { status: "queued"; pendingNoteId: string; reason: "reply_window_closed" }
+  /** sendText with queueIfClosed: false, outside the window: not sent, not queued. */
+  | { status: "dropped"; reason: "reply_window_closed" };
 
 export type ReplyButton = OutboundButton;
 
@@ -66,30 +68,35 @@ async function queueAsPendingNote(recipient: Recipient, body: string): Promise<S
 /**
  * Sends a text reply. On WhatsApp it never sends outside the 24h window: if
  * the user's last inbound message is older than 23h50m the text is stored in
- * `pending_notes` instead, to be appended to their next reply.
+ * `pending_notes` instead, to be appended to their next reply. With
+ * `queueIfClosed: false` (a notice that is only worth sending now, like
+ * "⏳ busy"), it is dropped instead.
  */
-export async function sendText(userId: string, body: string): Promise<SendResult> {
+export async function sendText(userId: string, body: string, opts: { queueIfClosed?: boolean } = {}): Promise<SendResult> {
   if (!body.trim()) throw new Error("Refusing to send an empty message");
   const recipient = await checkRecipient(userId);
-  if (!recipient.windowOpen) return queueAsPendingNote(recipient, body);
+  if (!recipient.windowOpen) {
+    if (opts.queueIfClosed === false) return { status: "dropped", reason: "reply_window_closed" };
+    return queueAsPendingNote(recipient, body);
+  }
   return { status: "sent", messageIds: await getChannel().sendText(recipient.chatId, body) };
 }
 
 /** sendText by user id (kept for background jobs). */
 export const sendTextToUser = sendText;
 
-/** Validates and shortens buttons: 1–3, titles ≤ 20 chars at a word boundary and unique, ids ≤ 256. */
-export function prepareButtons(buttons: readonly ReplyButton[]): ReplyButton[] {
-  if (buttons.length < 1 || buttons.length > MAX_BUTTONS) throw new Error(`Need 1 to ${MAX_BUTTONS} buttons`);
+/** Validates and shortens buttons: 1 to `max` (the channel's limit), titles ≤ 20 chars at a word boundary and unique, ids ≤ 256. */
+export function prepareButtons(buttons: readonly ReplyButton[], max: number = MAX_BUTTONS): ReplyButton[] {
+  if (buttons.length < 1 || buttons.length > max) throw new Error(`Need 1 to ${max} buttons`);
   const out = buttons.map((b) => ({ id: b.id, title: shortenButtonTitle(b.title) }));
   if (out.some((b) => !b.id || b.id.length > 256 || !b.title)) throw new Error("Invalid button id or title");
   if (new Set(out.map((b) => b.title)).size !== out.length) throw new Error("Button titles must be unique");
   return out;
 }
 
-/** Text with up to 3 buttons. Same 24h guard as sendText. Returns all message ids. */
+/** Text with up to the channel's maxButtons buttons. Same 24h guard as sendText. Returns all message ids. */
 export async function sendButtons(userId: string, bodyText: string, buttons: readonly ReplyButton[]): Promise<SendResult> {
-  const prepared = prepareButtons(buttons);
+  const prepared = prepareButtons(buttons, getChannel().maxButtons);
   if (!bodyText.trim()) throw new Error("Refusing to send an empty message");
   const recipient = await checkRecipient(userId);
   if (!recipient.windowOpen) return queueAsPendingNote(recipient, bodyText);
@@ -99,8 +106,8 @@ export async function sendButtons(userId: string, bodyText: string, buttons: rea
 export type AskResult = { questionId: string; status: "sent" | "cancelled"; messageIds: string[] };
 
 /**
- * Opens the question (superseding any open one), then sends it: ≤3 options as
- * buttons, more as a numbered list, none as a free-text question. Saves the
+ * Opens the question (superseding any open one), then sends it: up to the
+ * channel's maxButtons options as buttons, more as a numbered list, none as a free-text question. Saves the
  * sent message ids on the question (outbound_message_ids). If the 24h guard
  * queues it instead, or the send fails, the question is cancelled — never
  * left open unseen. Pending notes are not added here: the caller delivers
@@ -108,7 +115,7 @@ export type AskResult = { questionId: string; status: "sent" | "cancelled"; mess
  */
 export async function askQuestion(userId: string, spec: QuestionSpec): Promise<AskResult> {
   const question = await openQuestion(userId, spec);
-  const rendered = renderQuestion(question.id, question.question, question.options);
+  const rendered = renderQuestion(question.id, question.question, question.options, getChannel().maxButtons);
 
   let result: SendResult;
   try {

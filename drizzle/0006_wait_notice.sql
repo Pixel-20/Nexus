@@ -1,0 +1,1 @@
+ALTER TABLE "inbound_messages" ADD COLUMN "notified_wait_at" timestamp with time zone;

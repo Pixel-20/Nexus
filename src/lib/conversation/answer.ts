@@ -1,12 +1,13 @@
 import { and, eq } from "drizzle-orm";
+import { analyzeText } from "@/lib/ai/analyze";
 import { allDayOf, applyBareHourGuard, sameDayCandidates } from "@/lib/ai/date-guards";
-import { classifyIntent, shouldAskIntent } from "@/lib/ai/intent";
+import { shouldAskIntent } from "@/lib/ai/intent";
 import { orNullOnQuota } from "@/lib/ai/rate-limit";
-import { futureReminderOrNull, understand } from "@/lib/ai/understand";
+import { futureReminderOrNull, sameDate, understand } from "@/lib/ai/understand";
 import { formatReminderTime } from "@/lib/calendar/event";
-import { createReminderForItem, itemReminderReply } from "@/lib/calendar/item-reminder";
+import { createRemindersForItem, itemRemindersReply } from "@/lib/calendar/item-reminder";
 import { getDb } from "@/lib/db/client";
-import { items } from "@/lib/db/schema";
+import { items, MAX_SUGGESTED_REMINDERS, type SuggestedReminder } from "@/lib/db/schema";
 import {
   AI_LIMIT_REPLY,
   buildItemDraft,
@@ -21,15 +22,17 @@ import {
 } from "@/lib/ingest/item";
 import type { InboundAnswer } from "@/lib/channels/types";
 import {
+  chosenReminders,
   type DateCandidate,
+  dateFollowUp,
   type DatePickContext,
   datePickSpec,
   followUpQuestion,
   INTENT_OPTIONS,
   type IntentUnclearContext,
   type LinkNoteContext,
+  nextDateQuestion,
   type OfferReminderContext,
-  offerReminderSpec,
   type VoiceCheckContext,
   voiceConfirmedFollowUp,
   voiceRetypeSpec,
@@ -54,8 +57,8 @@ import type { TargetVia } from "./route";
 export type ReplyPlan = {
   reply: string | null;
   question?: QuestionSpec | null;
-  /** Set when a reminders row was created; the caller emits "reminder/created" after replying. */
-  reminderCreatedId?: string;
+  /** Reminder rows created (or still pending); the caller emits "reminder/created" for each after replying. */
+  reminderCreatedIds?: string[];
 };
 
 export const SKIP_REPLY = "Okay.";
@@ -133,7 +136,7 @@ export async function answerQuestion(q: Question, input: AnswerInput, ctx: Answe
 
   if (input.skip) {
     await closeWithDefault(q, "cancelled");
-    return { reply: keptDayReply(q, ctx.timezone) ?? SKIP_REPLY };
+    return { reply: keptDayReply(q, ctx.timezone) ?? SKIP_REPLY, question: await nextAfterDatePick(q, ctx) };
   }
 
   const needsOption = q.options.length > 0;
@@ -150,7 +153,7 @@ export async function answerQuestion(q: Question, input: AnswerInput, ctx: Answe
       };
     }
     await closeWithDefault(q, "cancelled");
-    return { reply: keptDayReply(q, ctx.timezone) ?? ROUNDS_EXHAUSTED_REPLY[q.kind] };
+    return { reply: keptDayReply(q, ctx.timezone) ?? ROUNDS_EXHAUSTED_REPLY[q.kind], question: await nextAfterDatePick(q, ctx) };
   }
   if (!needsOption && !input.text?.trim()) {
     await closeWithDefault(q, "cancelled");
@@ -174,6 +177,48 @@ export async function answerQuestion(q: Question, input: AnswerInput, ctx: Answe
   }
 }
 
+/**
+ * A date_pick of a message with several dates was skipped or given up on: go
+ * on with the next ambiguous date, else offer the dates the item has. (One
+ * date only: nothing more to ask.)
+ */
+async function nextAfterDatePick(q: Question, ctx: AnswerContext): Promise<QuestionSpec | null> {
+  if (q.kind !== "date_pick") return null;
+  const c = q.context as DatePickContext;
+  if (!c.multipleDates) return null;
+  return nextDateQuestion(c, await itemDates(ctx.userId, c.itemId), ctx.timezone);
+}
+
+/** The item's dates (empty if it is gone). */
+async function itemDates(userId: string, itemId: string): Promise<SuggestedReminder[]> {
+  const [item] = await getDb()
+    .select({ suggestedReminders: items.suggestedReminders })
+    .from(items)
+    .where(and(eq(items.id, itemId), eq(items.userId, userId)))
+    .limit(1);
+  return item?.suggestedReminders ?? [];
+}
+
+/** Pure: `list` plus `date`, unless the same date for the same thing is there already or the list is full. */
+export function withDate(list: readonly SuggestedReminder[], date: SuggestedReminder): SuggestedReminder[] {
+  if (list.some((d) => d.title === date.title && sameDate(d, date))) return [...list];
+  if (list.length >= MAX_SUGGESTED_REMINDERS) return [...list];
+  return [...list, date];
+}
+
+/** Adds a picked date to the item (idempotent: a retried step adds nothing). Returns the item's dates. */
+async function addItemDate(userId: string, itemId: string, date: SuggestedReminder): Promise<SuggestedReminder[]> {
+  const current = await itemDates(userId, itemId);
+  const next = withDate(current, date);
+  if (next.length !== current.length) {
+    await getDb()
+      .update(items)
+      .set({ suggestedReminders: next })
+      .where(and(eq(items.id, itemId), eq(items.userId, userId)));
+  }
+  return next;
+}
+
 async function archiveItem(userId: string, itemId: string): Promise<void> {
   await getDb()
     .update(items)
@@ -194,7 +239,7 @@ async function updateItemFromDraft(userId: string, itemId: string, draft: ItemDr
       priority: draft.priority,
       entities: draft.entities,
       actionItems: draft.actionItems,
-      suggestedReminder: draft.suggestedReminder,
+      suggestedReminders: draft.suggestedReminders,
     })
     .where(and(eq(items.id, itemId), eq(items.userId, userId)));
 }
@@ -207,9 +252,11 @@ async function answerIntentUnclear(c: IntentUnclearContext, optionId: string, us
   return handleIntent(option.intent, c.text);
 }
 
+/** "yes" (Add all / Add reminder) → every offered date; "r<n>" → the n-th only; "no" → none. One reminder row per date. */
 async function answerOfferReminder(c: OfferReminderContext, optionId: string, userId: string, now: Date): Promise<ReplyPlan> {
-  if (optionId !== "yes") return { reply: NO_REMINDER_REPLY };
-  return itemReminderReply(await createReminderForItem(userId, c.itemId, now));
+  const chosen = chosenReminders(c, optionId);
+  if (chosen.length === 0) return { reply: NO_REMINDER_REPLY };
+  return itemRemindersReply(await createRemindersForItem(userId, c.itemId, chosen, now));
 }
 
 async function answerDatePick(
@@ -224,19 +271,29 @@ async function answerDatePick(
   // A typed date is used exactly like a picked option.
   const candidate = picked ?? input.date ?? null;
   let reminder = candidate && futureReminderOrNull({ title: c.title, ...candidate }, now, ctx.timezone);
-  if (!reminder) return { reply: "That date has already passed, so I saved it without a date." };
+  if (!reminder) {
+    const next = c.multipleDates ? nextDateQuestion(c, await itemDates(ctx.userId, c.itemId), ctx.timezone) : null;
+    return { reply: "That date has already passed, so I saved it without a date.", question: next };
+  }
 
   // The day is settled, but "next Monday at 8" still has a bare hour: ask AM/PM as round 2 of the
   // same topic. Not after a question that was already about the time (all candidates on one day).
   if (rounds < MAX_ROUNDS && !sameDayCandidates(Object.values(c.candidates), ctx.timezone)) {
     // A tapped label ("Mon 14 Dec, 8:00 AM") is ours, not the user's: only a typed answer counts.
     const guardText = [c.originalText ?? "", picked ? "" : (input.text ?? "")].join("\n");
-    const guarded = applyBareHourGuard(guardText, reminder, now, ctx.timezone);
+    const guarded = applyBareHourGuard(guardText, reminder, now, ctx.timezone, { multipleDates: c.multipleDates });
     if (guarded.guard) console.info("[answer] date guard applied", { guard: guarded.guard, asked: Boolean(guarded.dateQuestion) });
     if (guarded.dateQuestion) {
       // Nothing is stored yet; if the AM/PM question is skipped, ignored or expires, the
       // chosen day goes on the item all-day (fallbackDay), so no time is guessed.
-      const base = { inboundMessageId: c.inboundMessageId, itemId: c.itemId, title: c.title, originalText: c.originalText ?? "" };
+      const base = {
+        inboundMessageId: c.inboundMessageId,
+        itemId: c.itemId,
+        title: c.title,
+        originalText: c.originalText ?? "",
+        pending: c.pending,
+        multipleDates: c.multipleDates,
+      };
       const spec = datePickSpec(base, guarded.dateQuestion, ctx.timezone);
       const day = allDayOf(reminder, ctx.timezone);
       const context: DatePickContext = {
@@ -248,15 +305,10 @@ async function answerDatePick(
     reminder = guarded.suggestedReminder ?? reminder;
   }
 
-  await getDb()
-    .update(items)
-    .set({ suggestedReminder: reminder })
-    .where(and(eq(items.id, c.itemId), eq(items.userId, ctx.userId)));
-  // New topic: whether to put the date on the calendar.
-  return {
-    reply: null,
-    question: offerReminderSpec({ inboundMessageId: c.inboundMessageId, itemId: c.itemId, reminder }, ctx.timezone, "Got it"),
-  };
+  // The date goes on the item next to its other dates. New topic: the next ambiguous date
+  // of the same message, else whether to put the dates on the calendar.
+  const dates = await addItemDate(ctx.userId, c.itemId, reminder);
+  return { reply: null, question: nextDateQuestion(c, dates, ctx.timezone) };
 }
 
 const LINK_SOURCE_TYPES: readonly IngestSourceType[] = ["link", "youtube", "instagram"];
@@ -303,12 +355,12 @@ async function answerLinkNote(c: LinkNoteContext, note: string, ctx: AnswerConte
   await updateItemFromDraft(ctx.userId, c.itemId, draft);
   if (!understanding) return { reply: AI_LIMIT_REPLY };
 
-  const base = { inboundMessageId: c.inboundMessageId, itemId: c.itemId };
-  const question = draft.dateQuestion
-    ? datePickSpec({ ...base, title: draft.title, originalText: note }, draft.dateQuestion, ctx.timezone)
-    : draft.suggestedReminder
-      ? offerReminderSpec({ ...base, reminder: draft.suggestedReminder }, ctx.timezone)
-      : null;
+  const question = dateFollowUp(
+    { inboundMessageId: c.inboundMessageId, itemId: c.itemId, originalText: note },
+    draft.dateQuestions,
+    draft.suggestedReminders,
+    ctx.timezone,
+  );
   return { reply: formatSavedReply(draft), question };
 }
 
@@ -321,32 +373,29 @@ async function answerVoiceCheck(c: VoiceCheckContext, input: AnswerInput, ctx: A
 }
 
 /**
- * The user typed what they said: the text pipeline runs again on it (intent →
- * understand) and rewrites the SAME item, never a second one. If it turns out
- * not to be a note, the voice item is archived and the intent handled instead.
- * With the daily AI limit used up, the typed text replaces the item's text raw.
+ * The user typed what they said: the text pipeline runs again on it (one
+ * call: intent + understanding) and rewrites the SAME item, never a second
+ * one. If it turns out not to be a note, the voice item is archived and the
+ * intent handled instead. With the daily AI limit used up, the typed text
+ * replaces the item's text raw.
  */
 async function answerVoiceRetype(c: VoiceCheckContext, text: string, ctx: AnswerContext, now: Date): Promise<ReplyPlan> {
-  const classified = await orNullOnQuota(() => classifyIntent(text));
-  if (classified && classified.intent !== "save_note") {
+  const analysis = await orNullOnQuota(() =>
+    analyzeText(text, {
+      now,
+      timezone: ctx.timezone,
+      sourceLabel: SOURCE_LABELS.voice,
+      hint: "The user typed this to correct the transcript of their voice note.",
+    }),
+  );
+  if (analysis && analysis.intent !== "save_note") {
     await archiveItem(ctx.userId, c.itemId);
-    return handleIntent(classified.intent, text);
+    return handleIntent(analysis.intent, text);
   }
 
-  const source = voiceSource(text);
-  const understanding = classified
-    ? await orNullOnQuota(() =>
-        understand(source.content, {
-          now,
-          timezone: ctx.timezone,
-          sourceLabel: SOURCE_LABELS.voice,
-          hint: "The user typed this to correct the transcript of their voice note.",
-        }),
-      )
-    : null;
-  const draft = buildItemDraft(source, "", understanding);
+  const draft = buildItemDraft(voiceSource(text), "", analysis?.understanding ?? null);
   await updateItemFromDraft(ctx.userId, c.itemId, draft);
-  if (!classified || !understanding) return { reply: AI_LIMIT_REPLY };
+  if (!analysis?.understanding) return { reply: AI_LIMIT_REPLY };
 
   return {
     reply: formatSavedReply(draft, SAVED_LEAD.updated),
@@ -355,12 +404,11 @@ async function answerVoiceRetype(c: VoiceCheckContext, text: string, ctx: Answer
       itemId: c.itemId,
       text,
       timezone: ctx.timezone,
-      intent: classified.raw,
-      askIntent: shouldAskIntent(classified.raw, text),
+      intent: analysis.raw,
+      askIntent: shouldAskIntent(analysis.raw, text),
       linkNote: { needed: false, hint: null },
-      title: draft.title,
-      dateQuestion: draft.dateQuestion,
-      suggestedReminder: draft.suggestedReminder,
+      dateQuestions: draft.dateQuestions,
+      suggestedReminders: draft.suggestedReminders,
     }),
   };
 }

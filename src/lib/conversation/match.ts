@@ -38,6 +38,7 @@ export type QuestionSpec = {
 
 export const QUESTION_TTL_MS = 2 * 60 * 60 * 1000;
 export const MAX_OPTIONS = 10;
+/** WhatsApp's reply-button limit, and the default. Each channel says its own (Channel.maxButtons; Telegram: 8). */
 export const MAX_BUTTONS = 3;
 export const MAX_BUTTON_TITLE_CHARS = 20;
 /** Asking about the same thing at most twice; then the safe default applies. */
@@ -141,13 +142,18 @@ export type AnswerMatch =
   | { type: "option"; optionId: string; method: MatchMethod }
   | { type: "skip" }
   | { type: "invalid_number"; max: number }
+  /** "yes"/"ok" to a question whose options aren't yes/no: ask for the number, keep the question open. */
+  | { type: "pick_number"; max: number }
+  /** A bare number to a free-text question: it is the answer, as typed. */
+  | { type: "text" }
   /** A button id that does not belong to this question (another question, or not ours). */
   | { type: "wrong_question" }
   | { type: "unknown" };
 
 /**
  * Deterministic answer matching (no AI). Button ids are only accepted when
- * they name THIS question and one of its options.
+ * they name THIS question and one of its options. A tap, a number, yes/no or
+ * skip never needs the model: only "unknown" goes on to it.
  */
 export function matchAnswer(
   question: Pick<Question, "id" | "options">,
@@ -184,7 +190,12 @@ export function matchAnswer(
   if (isYesNoQuestion(question)) {
     if (YES_WORDS.has(text)) return { type: "option", optionId: "yes", method: "yesno" };
     if (NO_WORDS.has(text)) return { type: "option", optionId: "no", method: "yesno" };
+    return { type: "unknown" };
   }
+  // Other questions: "no" declines (the safe default), "yes" can't say which option.
+  if (NO_WORDS.has(text)) return { type: "skip" };
+  if (YES_WORDS.has(text)) return question.options.length > 0 ? { type: "pick_number", max: question.options.length } : { type: "skip" };
+  if (question.options.length === 0 && parseNumber(text) !== null) return { type: "text" };
   return { type: "unknown" };
 }
 
@@ -197,13 +208,18 @@ export type RenderedQuestion =
 export const NUMBER_PROMPT = "Reply with a number, or *skip*.";
 export const FREE_TEXT_SUFFIX = "(or reply *skip*)";
 
-/** ≤3 options → reply buttons; more → a numbered text list; none → a free-text question. */
-export function renderQuestion(questionId: string, question: string, options: QuestionOption[]): RenderedQuestion {
+/** ≤ maxButtons options (the channel's: WhatsApp 3, Telegram 8) → buttons; more → a numbered text list; none → a free-text question. */
+export function renderQuestion(
+  questionId: string,
+  question: string,
+  options: QuestionOption[],
+  maxButtons: number = MAX_BUTTONS,
+): RenderedQuestion {
   if (options.length === 0) {
     const body = question.includes(FREE_TEXT_SUFFIX) ? question : `${question} ${FREE_TEXT_SUFFIX}`;
     return { mode: "text", body };
   }
-  if (options.length <= MAX_BUTTONS) {
+  if (options.length <= maxButtons) {
     return {
       mode: "buttons",
       body: question,

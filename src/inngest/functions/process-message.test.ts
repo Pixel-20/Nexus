@@ -9,9 +9,9 @@ import { createFakeDb } from "@/test/fake-db";
 
 const fake = createFakeDb();
 const m = vi.hoisted(() => ({
-  classifyIntent: vi.fn(),
+  analyzeText: vi.fn(),
   understand: vi.fn(),
-  transcribeAudio: vi.fn(),
+  analyzeVoiceNote: vi.fn(),
   readImage: vi.fn(),
   extractLink: vi.fn(),
   saveItem: vi.fn(),
@@ -22,17 +22,14 @@ const m = vi.hoisted(() => ({
 
 vi.mock("@/lib/db/client", () => ({ getDb: () => fake.db }));
 vi.mock("@/lib/env", () => ({ env: { DEFAULT_TIMEZONE: "Asia/Kolkata" } }));
-vi.mock("@/lib/ai/intent", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/ai/intent")>()),
-  classifyIntent: m.classifyIntent,
-}));
+vi.mock("@/lib/ai/analyze", () => ({ analyzeText: m.analyzeText }));
 vi.mock("@/lib/ai/understand", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/understand")>()),
   understand: m.understand,
 }));
 vi.mock("@/lib/ai/media", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/media")>()),
-  transcribeAudio: m.transcribeAudio,
+  analyzeVoiceNote: m.analyzeVoiceNote,
   readImage: m.readImage,
 }));
 vi.mock("@/lib/ingest/link", () => ({ extractLink: m.extractLink }));
@@ -60,7 +57,7 @@ const USER_ID = "00000000-0000-4000-8000-000000000001";
 const INBOUND_ID = "00000000-0000-4000-8000-000000000002";
 const quota = () => new AiQuotaExhaustedError("gemini-3.5-flash-lite");
 
-type Handler = (ctx: { event: unknown; step: unknown }) => Promise<unknown>;
+type Handler = (ctx: { event: unknown; step: unknown; attempt?: number }) => Promise<unknown>;
 const handler = (processMessage as unknown as { fn: Handler }).fn;
 
 const steps: string[] = [];
@@ -77,7 +74,7 @@ const step = {
 function inbound(message: Record<string, unknown>) {
   const original = inboundMessageSchema.parse({ id: "wamid.1", from: "919800000000", timestamp: "1", ...message });
   fake.queue([{ raw: { event: toInboundEvent(original, null), original }, externalMessageId: "wamid.1" }], [{ timezone: "Asia/Kolkata" }]);
-  return handler({ event: { data: { inboundMessageId: INBOUND_ID, userId: USER_ID } }, step });
+  return handler({ event: { data: { inboundMessageId: INBOUND_ID, userId: USER_ID } }, step, attempt: 0 });
 }
 
 /** The draft passed to saveItem. */
@@ -89,8 +86,8 @@ const NO_AI_FIELDS = {
   priority: "medium",
   entities: [],
   actionItems: [],
-  suggestedReminder: null,
-  dateQuestion: null,
+  suggestedReminders: [],
+  dateQuestions: [],
 };
 
 beforeEach(() => {
@@ -108,8 +105,8 @@ describe("process-message at the daily AI limit", () => {
     expect((processMessage as unknown as { opts: { retries: number } }).opts.retries).toBe(5);
   });
 
-  it("classifier over the limit: saves the raw text as a note, no AI fields, and says so", async () => {
-    m.classifyIntent.mockRejectedValueOnce(quota());
+  it("the text analysis over the limit: saves the raw text as a note, no AI fields, and says so", async () => {
+    m.analyzeText.mockRejectedValueOnce(quota());
     await inbound({ type: "text", text: { body: "Dentist on the 5th, ask about the crown" } });
 
     expect(m.saveItem).toHaveBeenCalledExactlyOnceWith(USER_ID, "wamid.1", expect.anything());
@@ -125,15 +122,19 @@ describe("process-message at the daily AI limit", () => {
     expect(steps).toContain("mark-done");
   });
 
-  it("understand over the limit: still saved, raw", async () => {
-    m.classifyIntent.mockResolvedValueOnce({
-      intent: "save_note",
-      raw: { intent: "save_note", confidence: 0.95, alternative: "question" },
+  it("a link read, then understand over the limit: the link is still saved, raw", async () => {
+    m.extractLink.mockResolvedValueOnce({
+      sourceType: "link",
+      sourceUrl: "https://example.com/a",
+      title: "Example",
+      content: "Body",
+      notice: null,
+      hint: null,
     });
     m.understand.mockRejectedValueOnce(quota());
-    await inbound({ type: "text", text: { body: "Idea: flashcards from voice notes" } });
+    await inbound({ type: "text", text: { body: "read later https://example.com/a" } });
 
-    expect(savedDraft()).toMatchObject({ contentText: "Idea: flashcards from voice notes", ...NO_AI_FIELDS });
+    expect(savedDraft()).toMatchObject({ sourceType: "link", title: "Example", ...NO_AI_FIELDS });
     expect(m.sendText).toHaveBeenCalledExactlyOnceWith(USER_ID, AI_LIMIT_REPLY);
   });
 
@@ -152,7 +153,7 @@ describe("process-message at the daily AI limit", () => {
 
   it("a voice note that can't be transcribed: saved as a placeholder to transcribe later", async () => {
     m.downloadMedia.mockResolvedValueOnce({ data: Buffer.from("ogg"), mimeType: "audio/ogg", fileSize: 3 });
-    m.transcribeAudio.mockRejectedValueOnce(quota());
+    m.analyzeVoiceNote.mockRejectedValueOnce(quota());
     await inbound({ type: "audio", audio: { id: "media-1", mime_type: "audio/ogg; codecs=opus", voice: true } });
 
     expect(savedDraft()).toMatchObject({ sourceType: "voice", title: "Voice note", contentText: null, ...NO_AI_FIELDS });
@@ -169,9 +170,9 @@ describe("process-message at the daily AI limit", () => {
   });
 
   it("greetings need no AI: answered even at the limit", async () => {
-    // The real classifier: its shortcut answers before any model call.
-    const actual = await vi.importActual<typeof import("@/lib/ai/intent")>("@/lib/ai/intent");
-    m.classifyIntent.mockImplementationOnce(actual.classifyIntent);
+    // The real analysis: its shortcut answers before any model call.
+    const actual = await vi.importActual<typeof import("@/lib/ai/analyze")>("@/lib/ai/analyze");
+    m.analyzeText.mockImplementationOnce(actual.analyzeText);
     await inbound({ type: "text", text: { body: "thanks!" } });
     expect(m.saveItem).not.toHaveBeenCalled();
     expect(m.sendText.mock.calls[0][1]).not.toBe(AI_LIMIT_REPLY);
@@ -179,7 +180,7 @@ describe("process-message at the daily AI limit", () => {
 
   it("a row from before Phase T (raw WhatsApp message, no event) is marked ignored, not processed", async () => {
     fake.queue([{ raw: { id: "wamid.old", from: "919800000000", timestamp: "1", type: "text" }, externalMessageId: "wamid.old" }]);
-    const result = await handler({ event: { data: { inboundMessageId: INBOUND_ID, userId: USER_ID } }, step });
+    const result = await handler({ event: { data: { inboundMessageId: INBOUND_ID, userId: USER_ID } }, step, attempt: 0 });
     expect(result).toEqual({ ignored: true });
     expect(fake.ops.some((op) => op.calls.some((c) => c.method === "set" && (c.args[0] as { status?: string }).status === "ignored"))).toBe(true);
     expect(m.sendText).not.toHaveBeenCalled();

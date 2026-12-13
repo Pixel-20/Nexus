@@ -23,8 +23,8 @@ const understanding: Understanding = {
   priority: "low",
   entities: [{ name: "Rust", type: "tech" }],
   action_items: [],
-  suggested_reminder: null,
-  date_question: null,
+  suggested_reminders: [],
+  date_questions: [],
 };
 
 const webSource: IngestSource = {
@@ -48,7 +48,7 @@ describe("formatSavedReply", () => {
     const draft = buildItemDraft(webSource, "", {
       ...understanding,
       priority: "high",
-      suggested_reminder: { title: "Deadline", startAt: "2026-12-19T12:30:00Z", allDay: false },
+      suggested_reminders: [{ title: "Deadline", startAt: "2026-12-19T12:30:00Z", allDay: false }],
     });
     expect(formatSavedReply(draft)).toBe(
       "✅ Saved: *Rust ownership explained*\nA walkthrough of borrowing and lifetimes.\n🏷 rust · high",
@@ -80,7 +80,7 @@ describe("buildItemDraft", () => {
     const draft = buildItemDraft(webSource, "read before Monday", {
       ...understanding,
       action_items: ["Read the borrowing chapter"],
-      suggested_reminder: { title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false },
+      suggested_reminders: [{ title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false }],
     });
     expect(draft).toEqual({
       sourceType: "link",
@@ -93,27 +93,25 @@ describe("buildItemDraft", () => {
       priority: "low",
       entities: [{ name: "Rust", type: "tech" }],
       actionItems: ["Read the borrowing chapter"],
-      suggestedReminder: { title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false },
-      dateQuestion: null,
+      suggestedReminders: [{ title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false }],
+      dateQuestions: [],
       notice: null,
     });
   });
 
-  it("drops the suggested reminder when there is a date question", () => {
+  it("keeps clear dates and ambiguous ones side by side (each asked or offered separately)", () => {
     const dateQuestion = {
+      title: "Exam",
       question: "Which 5th?",
       options: [
         { label: "5 Jan", startAt: "2027-01-05T00:00:00+05:30", allDay: true },
         { label: "5 Feb", startAt: "2027-02-05T00:00:00+05:30", allDay: true },
       ],
     };
-    const draft = buildItemDraft(webSource, "", {
-      ...understanding,
-      suggested_reminder: { title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false },
-      date_question: dateQuestion,
-    });
-    expect(draft.suggestedReminder).toBeNull();
-    expect(draft.dateQuestion).toEqual(dateQuestion);
+    const read = { title: "Read", startAt: "2026-12-14T09:00:00+05:30", allDay: false };
+    const draft = buildItemDraft(webSource, "", { ...understanding, suggested_reminders: [read], date_questions: [dateQuestion] });
+    expect(draft.suggestedReminders).toEqual([read]);
+    expect(draft.dateQuestions).toEqual([dateQuestion]);
   });
 
   it("falls back to sensible defaults without understanding", () => {
@@ -127,7 +125,8 @@ describe("buildItemDraft", () => {
       priority: "medium",
       entities: [],
       actionItems: [],
-      suggestedReminder: null,
+      suggestedReminders: [],
+      dateQuestions: [],
     });
     expect(buildItemDraft({ ...webSource, sourceType: "youtube", title: null }, "", null)).toMatchObject({
       title: "YouTube video",

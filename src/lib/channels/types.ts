@@ -59,12 +59,15 @@ export interface Channel {
   label: string;
   /** WhatsApp only allows free-form replies within 24h of the user's last message. */
   replyWindow: "24h" | "none";
-  maxButtons: 3;
+  /** Most buttons one question may show (WhatsApp 3 reply buttons; Telegram 8, one per row). More → a numbered list. */
+  maxButtons: number;
   /** Sends text (split as needed). Returns the outbound message ids. */
   sendText(chatId: string, text: string): Promise<string[]>;
-  /** Sends text with up to 3 buttons (already shortened by the caller). Returns all outbound message ids. */
+  /** Sends text with up to maxButtons buttons (already shortened by the caller). Returns all outbound message ids. */
   sendButtons(chatId: string, text: string, buttons: OutboundButton[]): Promise<string[]>;
   downloadMedia(ref: string): Promise<MediaFile>;
   /** Best effort, first step of processing (Telegram: answer the tap, typing indicator). */
   onProcessingStart?(event: InboundEvent): Promise<void>;
+  /** Best effort "typing…" again (Telegram), e.g. when a step retries after a rate-limit wait. */
+  sendTyping?(chatId: string): Promise<void>;
 }

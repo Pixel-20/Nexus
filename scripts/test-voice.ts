@@ -1,5 +1,5 @@
 /**
- * Transcribes a voice note with the same code the app uses, to check for real
+ * Analyzes a voice note (transcript + intent + understanding, one call) with the same code the app uses, to check for real
  * that Gemini accepts WhatsApp's OGG/Opus audio:
  *
  *   npx tsx scripts/test-voice.ts [path]        (default: ./samples/voice.ogg)
@@ -18,7 +18,8 @@ async function main() {
   const { readFile } = await import("node:fs/promises");
   const { waitOnRateLimits } = await import("@/lib/ai/rate-limit");
   waitOnRateLimits(); // shared limiter: wait for a free slot instead of failing
-  const { transcribeAudio } = await import("@/lib/ai/media");
+  const { analyzeVoiceNote } = await import("@/lib/ai/media");
+  const { env } = await import("@/lib/env");
 
   const data = await readFile(path);
   console.log(`File: ${path} (${data.byteLength} bytes)`);
@@ -28,7 +29,7 @@ async function main() {
 
   console.log('Sending as inlineData, mimeType "audio/ogg"…');
   try {
-    const t = await transcribeAudio(data, "audio/ogg");
+    const t = await analyzeVoiceNote(data, "audio/ogg", { now: new Date(), timezone: env.DEFAULT_TIMEZONE });
     console.log("✅ Gemini accepted the file as audio/ogg");
     console.log(JSON.stringify(t, null, 2));
   } catch (err) {

@@ -29,9 +29,10 @@ export type ItemDraft = {
   priority: Priority;
   entities: Understanding["entities"];
   actionItems: string[];
-  suggestedReminder: SuggestedReminder | null;
-  /** Not stored: asked as a date_pick question after saving. */
-  dateQuestion: DateQuestion | null;
+  /** Clear future dates (≤3), each with its own title. */
+  suggestedReminders: SuggestedReminder[];
+  /** Not stored: ambiguous dates, asked one at a time as date_pick questions after saving. */
+  dateQuestions: DateQuestion[];
   /** Shown in the reply, not stored. */
   notice: string | null;
 };
@@ -120,8 +121,8 @@ export function buildItemDraft(source: IngestSource, note: string, understanding
     priority: u?.priority ?? "medium",
     entities: u?.entities ?? [],
     actionItems: u?.action_items ?? [],
-    suggestedReminder: u?.date_question ? null : (u?.suggested_reminder ?? null),
-    dateQuestion: u?.date_question ?? null,
+    suggestedReminders: u?.suggested_reminders ?? [],
+    dateQuestions: u?.date_questions ?? [],
     notice: source.notice,
   };
 }

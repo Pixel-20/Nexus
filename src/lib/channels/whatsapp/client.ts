@@ -1,3 +1,4 @@
+import { MAX_BUTTONS } from "@/lib/conversation/match";
 import { env } from "@/lib/env";
 import { splitMessage } from "@/lib/messaging/text";
 import { requireVar } from "../require-var";
@@ -114,7 +115,8 @@ export const whatsappChannel: Channel = {
   name: "whatsapp",
   label: "WhatsApp",
   replyWindow: "24h",
-  maxButtons: 3,
+  /** Meta allows at most 3 reply buttons. */
+  maxButtons: MAX_BUTTONS,
   sendText,
   sendButtons,
   downloadMedia,

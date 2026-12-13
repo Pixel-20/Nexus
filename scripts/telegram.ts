@@ -54,7 +54,7 @@ const COMMANDS = [
   { command: "calendar_status", description: "Which calendar is linked" },
   { command: "disconnect_calendar", description: "Unlink Google Calendar" },
   { command: "test_reminder", description: "Add a test event in 3 minutes" },
-  { command: "remind", description: "Add the last date I found" },
+  { command: "remind", description: "Add the last dates I found" },
 ];
 
 async function main(): Promise<void> {

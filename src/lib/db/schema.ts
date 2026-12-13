@@ -86,12 +86,17 @@ export const inboundMessages = pgTable(
     raw: jsonb("raw").notNull(),
     status: inboundStatusEnum("status").notNull().default("received"),
     error: text("error"),
+    /** When the "⏳ I'm a bit busy" notice went out for this message (at most once per message). */
+    notifiedWaitAt: tstz("notified_wait_at"),
     createdAt: createdAt(),
   },
   (t) => [index("inbound_messages_user_created_idx").on(t.userId, t.createdAt)],
 );
 
+/** A date found in an item: its own short title ("Submit research proposal"), ISO start, all-day or timed. */
 export type SuggestedReminder = { title: string; startAt: string; allDay: boolean };
+/** An item holds at most this many dates. */
+export const MAX_SUGGESTED_REMINDERS = 3;
 
 export const items = pgTable(
   "items",
@@ -110,7 +115,8 @@ export const items = pgTable(
     priority: priorityEnum("priority").notNull().default("medium"),
     entities: jsonb("entities").$type<unknown[]>().notNull().default([]),
     actionItems: jsonb("action_items").$type<string[]>().notNull().default([]),
-    suggestedReminder: jsonb("suggested_reminder").$type<SuggestedReminder | null>(),
+    /** Up to MAX_SUGGESTED_REMINDERS dates found in the item, each with its own title. */
+    suggestedReminders: jsonb("suggested_reminders").$type<SuggestedReminder[]>().notNull().default([]),
     externalMessageId: text("external_message_id"),
     status: itemStatusEnum("status").notNull().default("active"),
     surfaceCount: integer("surface_count").notNull().default(0),

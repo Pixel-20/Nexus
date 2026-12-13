@@ -163,8 +163,16 @@ async function onProcessingStart(event: InboundEvent): Promise<void> {
       );
     }
   }
-  await bestEffort("sendChatAction", () => callTelegram("sendChatAction", { chat_id: event.chatId, action: "typing" }));
+  await sendTyping(event.chatId);
 }
+
+/** "typing…" (best effort): Telegram shows it for ~5 s or until the next message. */
+async function sendTyping(chatId: string): Promise<void> {
+  await bestEffort("sendChatAction", () => callTelegram("sendChatAction", { chat_id: chatId, action: "typing" }));
+}
+
+/** Inline keyboards can be long; one button per row keeps them readable. */
+export const TELEGRAM_MAX_BUTTONS = 8;
 
 type TelegramFile = { file_id: string; file_size?: number; file_path?: string };
 
@@ -206,9 +214,10 @@ export const telegramChannel: Channel = {
   name: "telegram",
   label: "Telegram",
   replyWindow: "none",
-  maxButtons: 3,
+  maxButtons: TELEGRAM_MAX_BUTTONS,
   sendText,
   sendButtons,
   downloadMedia,
   onProcessingStart,
+  sendTyping,
 };

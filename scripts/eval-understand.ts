@@ -26,7 +26,9 @@ type Expect =
   | { kind: "question" }
   /** Either a date question or a reminder on `date` is acceptable. */
   | { kind: "either"; date: string }
-  | { kind: "none" };
+  | { kind: "none" }
+  /** Several clear dates, each with its own title. */
+  | { kind: "dates"; dates: string[] };
 
 type Case = { text: string; expect: Expect; summary: "one" | "multi"; why: string };
 
@@ -44,6 +46,7 @@ const CASES: Case[] = [
   { text: "submit tax documents by 20 Dec", expect: { kind: "reminder", date: "2026-12-20", allDay: true }, summary: "one", why: "explicit date" },
   { text: "pay rent on the 5th", expect: { kind: "question" }, summary: "one", why: "the 5th, no month" },
   { text: "team meeting tomorrow at 8", expect: { kind: "question" }, summary: "one", why: "8 am or pm?" },
+  { text: "Submit the major project research proposal on 15th Dec and movies with Sam on 18th Dec", expect: { kind: "dates", dates: ["2026-12-15", "2026-12-18"] }, summary: "one", why: "two dates, two titles" },
   { text: "Book recommendation from Riya: The Pragmatic Programmer, she says it changed how she codes", expect: { kind: "none" }, summary: "one", why: "no day mentioned" },
 ];
 
@@ -61,8 +64,14 @@ async function main() {
   const dateOf = (iso: string) => localDate(new Date(iso), TZ);
 
   function checkDate(e: Expect, u: U): boolean {
-    const r = u.suggested_reminder;
-    const dq = u.date_question;
+    const r = u.suggested_reminders.length === 1 ? u.suggested_reminders[0] : undefined;
+    const dq = u.date_questions[0];
+    if (e.kind === "dates") {
+      const got = u.suggested_reminders.map((d) => dateOf(d.startAt));
+      const titles = new Set(u.suggested_reminders.map((d) => d.title));
+      return u.date_questions.length === 0 && got.join() === e.dates.join() && titles.size === e.dates.length;
+    }
+    if (u.suggested_reminders.length > 1) return false;
     switch (e.kind) {
       case "none":
         return !r && !dq;
@@ -85,6 +94,8 @@ async function main() {
         return `reminder ${e.date}${e.allDay ? " (all day)" : " (timed)"}`;
       case "either":
         return `date_question, or reminder ${e.date}`;
+      case "dates":
+        return `reminders ${e.dates.join(", ")}, each with its own title`;
     }
   }
 
@@ -115,19 +126,31 @@ async function main() {
       rows.push([String(i + 1), input, "ERROR", "", ""]);
       return;
     }
-    const r = u.suggested_reminder;
-    const dq = u.date_question;
+    const r = u.suggested_reminders[0];
+    const dq = u.date_questions[0];
     console.log(`   title:    ${u.title}`);
     console.log(`   summary:  ${u.summary}`);
-    console.log(`   reminder: ${r ? `${formatReminderTime(new Date(r.startAt), TZ, r.allDay)} — "${r.title}" (${r.startAt}${r.allDay ? ", all day" : ""})` : "null"}`);
-    console.log(`   question: ${dq ? `${dq.question} [${dq.options.map((o) => formatReminderTime(new Date(o.startAt), TZ, o.allDay)).join(" | ")}]` : "null"}`);
+    for (const d of u.suggested_reminders.length ? u.suggested_reminders : [null]) {
+      console.log(`   reminder: ${d ? `${formatReminderTime(new Date(d.startAt), TZ, d.allDay)} — "${d.title}" (${d.startAt}${d.allDay ? ", all day" : ""})` : "none"}`);
+    }
+    for (const q of u.date_questions.length ? u.date_questions : [null]) {
+      console.log(`   question: ${q ? `"${q.title}": ${q.question} [${q.options.map((o) => formatReminderTime(new Date(o.startAt), TZ, o.allDay)).join(" | ")}]` : "none"}`);
+    }
 
     const n = sentences(u.summary);
     const w = words(u.summary);
-    const lengthOk = c.summary === "one" ? n === 1 : n >= 2 && n <= 4 && w <= 90;
+    // Never "The user…": the summary restates the content.
+    const lengthOk = (c.summary === "one" ? n === 1 : n >= 2 && n <= 4 && w <= 90) && !/\bthe user\b/i.test(u.summary);
     const dateOk = checkDate(c.expect, u);
     console.log(`   check:    date ${dateOk ? "✓" : "✗"} · summary ${n} sentence(s), ${w} words ${lengthOk ? "✓" : "✗"}\n`);
-    const got = r ? `reminder ${dateOf(r.startAt)}${r.allDay ? "" : " timed"}` : dq ? "date_question" : "none";
+    const got =
+      u.suggested_reminders.length > 1
+        ? `reminders ${u.suggested_reminders.map((d) => dateOf(d.startAt)).join(",")}`
+        : r
+          ? `reminder ${dateOf(r.startAt)}${r.allDay ? "" : " timed"}`
+          : dq
+            ? "date_question"
+            : "none";
     rows.push([String(i + 1), input.slice(0, 38), got, dateOk ? "✓" : "✗", `${n}s/${w}w ${lengthOk ? "✓" : "✗"}`]);
   });
 

@@ -1,8 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const { generateJson } = vi.hoisted(() => ({ generateJson: vi.fn() }));
 vi.mock("@/lib/env", () => ({ env: { MODEL_FAST: "fast" } }));
+vi.mock("./gemini", async (importOriginal) => ({ ...(await importOriginal<typeof import("./gemini")>()), generateJson }));
 
 const {
+  analyzeVoiceNote,
   buildMediaUserPrompt,
   imageReadingSchema,
   MAX_PDF_KEY_TEXT_CHARS,
@@ -10,7 +13,10 @@ const {
   titleFromFilename,
   transcriptContent,
   transcriptionSchema,
+  voiceAnalysisSchema,
 } = await import("./media");
+const { intentSchema } = await import("./intent");
+const { understandingSchema } = await import("./understand");
 
 const understanding = {
   title: "Electricity bill",
@@ -20,9 +26,14 @@ const understanding = {
   priority: "high",
   entities: [],
   action_items: [],
-  suggested_reminder: null,
-  date_question: null,
+  suggested_reminders: [],
+  date_questions: [],
 };
+
+beforeEach(() => {
+  generateJson.mockReset();
+  vi.spyOn(console, "info").mockImplementation(() => {});
+});
 
 describe("schemas", () => {
   it("image: OCR text and description plus the understand() fields", () => {
@@ -42,6 +53,57 @@ describe("schemas", () => {
     expect(transcriptionSchema.safeParse({ transcript: "", language: "en", english_translation: null, clarity: "maybe" }).success).toBe(
       false,
     );
+  });
+});
+
+describe("analyzeVoiceNote (one call: transcript + clarity + intent + understanding)", () => {
+  const NOW = new Date("2026-12-13T10:00:00+05:30");
+  const ctx = { now: NOW, timezone: "Asia/Kolkata" };
+  const answer = (over: Record<string, unknown> = {}) => ({
+    transcript: "Submit the research proposal on 15th December and movies on the 18th",
+    language: "en",
+    english_translation: null,
+    clarity: "clear",
+    intent: "save_note",
+    confidence: 0.9,
+    alternative: "reminder",
+    ...understanding,
+    suggested_reminders: [
+      { title: "Submit research proposal", startAt: "2026-12-15T00:00:00+05:30", allDay: true },
+      { title: "Movies", startAt: "2026-12-18T00:00:00+05:30", allDay: true },
+    ],
+    ...over,
+  });
+
+  it("the schema merges the transcription, intent and understanding fields", () => {
+    expect(Object.keys(voiceAnalysisSchema.shape).sort()).toEqual(
+      [...Object.keys(transcriptionSchema.shape), ...Object.keys(intentSchema.shape), ...Object.keys(understandingSchema.shape)].sort(),
+    );
+  });
+
+  it("makes exactly one model call with the audio and returns everything", async () => {
+    generateJson.mockResolvedValueOnce(answer());
+    const result = await analyzeVoiceNote(Buffer.from("ogg"), "audio/ogg", ctx);
+
+    expect(generateJson).toHaveBeenCalledTimes(1);
+    const [, systemPrompt, parts, schema, options] = generateJson.mock.calls[0];
+    expect(schema).toBe(voiceAnalysisSchema);
+    expect(options).toMatchObject({ label: "voice" });
+    expect(parts[0]).toEqual({ inlineData: { data: Buffer.from("ogg").toString("base64"), mimeType: "audio/ogg" } });
+    expect(systemPrompt).toContain("transcript: exactly what was said, verbatim");
+    expect(systemPrompt).toContain("intent: what the user wants Nexus to do with this message");
+    expect(result).toMatchObject({ transcript: answer().transcript, clarity: "clear", intent: "save_note" });
+    expect(result.understanding.suggested_reminders.map((r) => r.title)).toEqual(["Submit research proposal", "Movies"]);
+  });
+
+  it("keeps unclear clarity (voice_check is asked) and a shortcut transcript wins over the model's intent", async () => {
+    generateJson.mockResolvedValueOnce(answer({ clarity: "unclear" }));
+    expect((await analyzeVoiceNote(Buffer.from("x"), "audio/ogg", ctx)).clarity).toBe("unclear");
+
+    generateJson.mockResolvedValueOnce(answer({ transcript: "Thank you!", intent: "save_note", confidence: 0.7 }));
+    const thanks = await analyzeVoiceNote(Buffer.from("x"), "audio/ogg", ctx);
+    expect(thanks.intent).toBe("smalltalk");
+    expect(thanks.raw).toEqual({ intent: "smalltalk", confidence: 1, alternative: "save_note" });
   });
 });
 

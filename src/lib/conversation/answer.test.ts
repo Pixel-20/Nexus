@@ -5,8 +5,8 @@ import { argsOf, createFakeDb, renderSql } from "@/test/fake-db";
 const fake = createFakeDb();
 const mocks = vi.hoisted(() => ({
   understand: vi.fn(),
-  createReminderForItem: vi.fn(),
-  classifyIntent: vi.fn(),
+  createRemindersForItem: vi.fn(),
+  analyzeText: vi.fn(),
 }));
 
 vi.mock("@/lib/db/client", () => ({ getDb: () => fake.db }));
@@ -15,21 +15,20 @@ vi.mock("@/lib/ai/understand", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/understand")>()),
   understand: mocks.understand,
 }));
-vi.mock("@/lib/ai/intent", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/ai/intent")>()),
-  classifyIntent: mocks.classifyIntent,
-}));
+vi.mock("@/lib/ai/analyze", () => ({ analyzeText: mocks.analyzeText }));
 vi.mock("@/lib/calendar/item-reminder", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/calendar/item-reminder")>()),
-  createReminderForItem: mocks.createReminderForItem,
+  createRemindersForItem: mocks.createRemindersForItem,
 }));
 
-const { answerQuestion, keptDayReply, ALREADY_ANSWERED_REPLY, KEPT_NOTE_REPLY, NOT_UNDERSTOOD_REPLY, ROUNDS_EXHAUSTED_REPLY, SKIP_REPLY, stripNote, unreadableTapReply, VOICE_KEPT_REPLY } =
+const { answerQuestion, withDate, keptDayReply, ALREADY_ANSWERED_REPLY, KEPT_NOTE_REPLY, NOT_UNDERSTOOD_REPLY, ROUNDS_EXHAUSTED_REPLY, SKIP_REPLY, stripNote, unreadableTapReply, VOICE_KEPT_REPLY } =
   await import("./answer");
 const { SAFE_DEFAULT_ACTIONS, QUESTION_KINDS } = await import("./questions");
 const { QUESTION_REPLY } = await import("@/lib/ingest/item");
 const kinds = await import("./kinds");
 const guards = await import("@/lib/ai/date-guards");
+const itemReminder = await vi.importActual<typeof import("@/lib/calendar/item-reminder")>("@/lib/calendar/item-reminder");
+const { reminders } = await import("@/lib/db/schema");
 type Question = import("./match").Question;
 
 const USER = "00000000-0000-4000-8000-000000000001";
@@ -65,8 +64,8 @@ beforeEach(() => {
   fake.reset();
   vi.restoreAllMocks();
   mocks.understand.mockReset();
-  mocks.createReminderForItem.mockReset();
-  mocks.classifyIntent.mockReset();
+  mocks.createRemindersForItem.mockReset();
+  mocks.analyzeText.mockReset();
   vi.spyOn(console, "info").mockImplementation(() => {});
 });
 
@@ -74,7 +73,7 @@ describe("safe defaults", () => {
   it.each(QUESTION_KINDS)("skip on %s applies its safe default, cancels it and replies 'Okay.'", async (kind) => {
     const action = vi.spyOn(SAFE_DEFAULT_ACTIONS, kind);
     const plan = await answerQuestion(question({ kind }), { optionId: null, text: null, skip: true }, ctx);
-    expect(plan).toEqual({ reply: SKIP_REPLY });
+    expect(plan).toEqual({ reply: SKIP_REPLY, question: null });
     expect(action).toHaveBeenCalledOnce();
     expect(argsOf(fake.batches[0][0], "set")?.[0]).toMatchObject({ status: "cancelled" });
   });
@@ -96,7 +95,7 @@ describe("rounds", () => {
   it("uses the safe default after the second round", async () => {
     const action = vi.spyOn(SAFE_DEFAULT_ACTIONS, "date_pick");
     const plan = await answerQuestion(question({ kind: "date_pick", rounds: 2 }), { optionId: null, text: "?" }, ctx);
-    expect(plan).toEqual({ reply: ROUNDS_EXHAUSTED_REPLY.date_pick });
+    expect(plan).toEqual({ reply: ROUNDS_EXHAUSTED_REPLY.date_pick, question: null });
     expect(action).toHaveBeenCalledOnce();
   });
 });
@@ -106,7 +105,7 @@ describe("claiming", () => {
     fake.queue([], [{ status: "answered", context: { answeredBy: "inbound-other" } }]);
     const plan = await answerQuestion(question(), { optionId: "yes", text: null }, ctx);
     expect(plan).toEqual({ reply: ALREADY_ANSWERED_REPLY });
-    expect(mocks.createReminderForItem).not.toHaveBeenCalled();
+    expect(mocks.createRemindersForItem).not.toHaveBeenCalled();
   });
 });
 
@@ -137,24 +136,82 @@ describe("intent_unclear", () => {
 });
 
 describe("offer_reminder", () => {
+  const dentist = { title: "Dentist", startAt: "2026-12-19T18:00:00+05:30", allDay: false };
+  const oneDate = question({ context: { inboundMessageId: "inbound-1", itemId: "item-1", reminders: [dentist] } });
+
   it("yes: creates the reminder and asks the caller to emit reminder/created", async () => {
     claimOk();
-    mocks.createReminderForItem.mockResolvedValue({
-      status: "created",
-      reminderId: "rem-1",
-      reminderStatus: "pending_calendar",
-      title: "Dentist",
-      when: "Sat 19 Dec, 6:00 PM",
+    mocks.createRemindersForItem.mockResolvedValue({
+      status: "ok",
+      dates: [{ status: "created", reminderId: "rem-1", reminderStatus: "pending_calendar", title: "Dentist", when: "Sat 19 Dec, 6:00 PM" }],
     });
-    const plan = await answerQuestion(question(), { optionId: "yes", text: null }, ctx);
-    expect(mocks.createReminderForItem).toHaveBeenCalledWith(USER, "item-1", NOW);
-    expect(plan).toEqual({ reply: "Adding *Dentist* (Sat 19 Dec, 6:00 PM) to Google Calendar…", reminderCreatedId: "rem-1" });
+    const plan = await answerQuestion(oneDate, { optionId: "yes", text: null }, ctx);
+    expect(mocks.createRemindersForItem).toHaveBeenCalledWith(USER, "item-1", [dentist], NOW);
+    expect(plan).toEqual({ reply: "Adding *Dentist* (Sat 19 Dec, 6:00 PM) to Google Calendar…", reminderCreatedIds: ["rem-1"] });
+  });
+
+  it("a question opened before multiple dates (context.reminder) still works", async () => {
+    claimOk();
+    mocks.createRemindersForItem.mockResolvedValue({ status: "ok", dates: [] });
+    await answerQuestion(question({ context: { inboundMessageId: "inbound-1", itemId: "item-1", reminder: dentist } }), { optionId: "yes", text: null }, ctx);
+    expect(mocks.createRemindersForItem).toHaveBeenCalledWith(USER, "item-1", [dentist], NOW);
   });
 
   it("no: nothing is created", async () => {
     claimOk();
-    expect((await answerQuestion(question(), { optionId: "no", text: null }, ctx)).reply).toBe("Okay, no reminder.");
-    expect(mocks.createReminderForItem).not.toHaveBeenCalled();
+    expect((await answerQuestion(oneDate, { optionId: "no", text: null }, ctx)).reply).toBe("Okay, no reminder.");
+    expect(mocks.createRemindersForItem).not.toHaveBeenCalled();
+  });
+
+  describe("two dates", () => {
+    const proposal = { title: "Submit research proposal", startAt: "2026-12-15T00:00:00+05:30", allDay: true };
+    const movies = { title: "Movies", startAt: "2026-12-18T00:00:00+05:30", allDay: true };
+    const spec = kinds.offerReminderSpec({ inboundMessageId: "inbound-1", itemId: "item-1", reminders: [proposal, movies] }, TZ);
+    const q = question({ question: spec.question, options: spec.options, context: spec.context });
+
+    beforeEach(() => mocks.createRemindersForItem.mockImplementation(itemReminder.createRemindersForItem));
+
+    it("Add all creates two reminders rows, each with its own title, linked to the item", async () => {
+      claimOk();
+      fake.queue(
+        [{ id: "item-1", timezone: TZ }], // the item (active, the user's)
+        [], // no reminders for it yet
+        [{ id: "rem-1", status: "pending_calendar" }],
+        [{ id: "rem-2", status: "pending_calendar" }],
+      );
+      const plan = await answerQuestion(q, { optionId: "yes", text: null }, ctx);
+
+      const inserts = fake.ops.filter((o) => o.kind === "insert" && o.table === reminders);
+      expect(inserts.map((o) => argsOf(o, "values")?.[0])).toEqual([
+        expect.objectContaining({ userId: USER, itemId: "item-1", title: "Submit research proposal", allDay: true, status: "pending_calendar" }),
+        expect.objectContaining({ userId: USER, itemId: "item-1", title: "Movies", allDay: true, status: "pending_calendar" }),
+      ]);
+      expect(plan).toEqual({
+        reply: "Adding 2 dates to Google Calendar…\n• *Submit research proposal* — Tue 15 Dec\n• *Movies* — Fri 18 Dec",
+        reminderCreatedIds: ["rem-1", "rem-2"],
+      });
+    });
+
+    it("'2 only' creates just that date", async () => {
+      claimOk();
+      fake.queue([{ id: "item-1", timezone: TZ }], [], [{ id: "rem-2", status: "pending_calendar" }]);
+      const plan = await answerQuestion(q, { optionId: "r2", text: null }, ctx);
+      const inserts = fake.ops.filter((o) => o.kind === "insert" && o.table === reminders);
+      expect(inserts.map((o) => (argsOf(o, "values")?.[0] as { title: string }).title)).toEqual(["Movies"]);
+      expect(plan.reminderCreatedIds).toEqual(["rem-2"]);
+    });
+
+    it("a retried step never adds a date twice", async () => {
+      claimOk();
+      fake.queue(
+        [{ id: "item-1", timezone: TZ }],
+        [{ id: "rem-1", status: "pending_calendar", title: "Submit research proposal", startAt: new Date(proposal.startAt), allDay: true }],
+        [{ id: "rem-2", status: "pending_calendar" }],
+      );
+      const plan = await answerQuestion(q, { optionId: "yes", text: null }, ctx);
+      expect(fake.ops.filter((o) => o.kind === "insert")).toHaveLength(1);
+      expect(plan.reminderCreatedIds).toEqual(["rem-1", "rem-2"]);
+    });
   });
 });
 
@@ -176,13 +233,15 @@ describe("date_pick", () => {
     },
   });
 
-  it("sets the item's suggested_reminder, then offers to add it", async () => {
+  it("adds the date to the item's suggested_reminders, then offers to add it", async () => {
     claimOk();
+    fake.queue([{ suggestedReminders: [] }]);
     const plan = await answerQuestion(q, { optionId: "d1", text: null }, ctx);
-    const update = fake.ops.find((o) => o.table === items);
+    const update = fake.ops.find((o) => o.table === items && o.kind === "update");
     expect(argsOf(update, "set")?.[0]).toEqual({
-      suggestedReminder: { title: "Exam", startAt: "2027-01-05T00:00:00+05:30", allDay: true },
+      suggestedReminders: [{ title: "Exam", startAt: "2027-01-05T00:00:00+05:30", allDay: true }],
     });
+    expect(renderSql(argsOf(update, "where")?.[0]).params).toEqual(["item-1", USER]);
     expect(plan.reply).toBeNull();
     expect(plan.question).toMatchObject({
       kind: "offer_reminder",
@@ -196,6 +255,65 @@ describe("date_pick", () => {
     const plan = await answerQuestion(q, { optionId: "d2", text: null }, ctx);
     expect(plan.reply).toMatch(/already passed/);
     expect(fake.ops.find((o) => o.table === items)).toBeUndefined();
+  });
+});
+
+describe("date_pick with several dates in the message", () => {
+  const proposal = { title: "Submit research proposal", startAt: "2026-12-15T00:00:00+05:30", allDay: true };
+  const exam = {
+    title: "Exam",
+    question: "Which 5th is the exam?",
+    options: [
+      { label: "5 Jan", startAt: "2027-01-05T00:00:00+05:30", allDay: true },
+      { label: "5 Feb", startAt: "2027-02-05T00:00:00+05:30", allDay: true },
+    ],
+  };
+  const fees = { ...exam, title: "Pay fees", question: "Which 9th?" };
+  const base = { inboundMessageId: "inbound-1", itemId: "item-1", originalText: "proposal on 15 Dec, exam on the 5th, fees on the 9th" };
+  const ask = (spec: import("./match").QuestionSpec) =>
+    question({ kind: spec.kind, question: spec.question, options: spec.options, context: spec.context, rounds: spec.rounds ?? 1 });
+
+  it("one ambiguous + one clear: the picked date joins the clear one, then both are offered", async () => {
+    const q = ask(kinds.dateFollowUp(base, [exam], [proposal], TZ)!);
+    expect(q.question).toMatch(/^📅 Exam — Which 5th is the exam\?/);
+    claimOk();
+    fake.queue([{ suggestedReminders: [proposal] }]);
+    const plan = await answerQuestion(q, { optionId: "d1", text: null }, ctx);
+
+    const update = fake.ops.find((o) => o.table === items && o.kind === "update");
+    expect(argsOf(update, "set")?.[0]).toEqual({
+      suggestedReminders: [proposal, { title: "Exam", startAt: "2027-01-05T00:00:00+05:30", allDay: true }],
+    });
+    expect(plan.question?.kind).toBe("offer_reminder");
+    expect(plan.question?.question).toBe(
+      "📅 Found 2 dates:\n1) Submit research proposal — Tue 15 Dec\n2) Exam — Tue 5 Jan\nAdd to your calendar?",
+    );
+    expect(plan.question?.options.map((o) => o.label)).toEqual(["Add all", "1 only", "2 only", "No thanks"]);
+  });
+
+  it("two ambiguous dates are asked one at a time", async () => {
+    const q = ask(kinds.dateFollowUp(base, [exam, fees], [], TZ)!);
+    claimOk();
+    fake.queue([{ suggestedReminders: [] }]);
+    const plan = await answerQuestion(q, { optionId: "d2", text: null }, ctx);
+    expect(plan.question).toMatchObject({ kind: "date_pick", context: { title: "Pay fees", multipleDates: true } });
+    expect(plan.question?.question).toMatch(/^📅 Pay fees — Which 9th\?/);
+    expect(plan.question?.rounds).toBeUndefined(); // each date gets its own 2 rounds
+  });
+
+  it("skipping one date goes on to the next, and its safe default applies", async () => {
+    const q = ask(kinds.dateFollowUp(base, [exam], [proposal], TZ)!);
+    fake.queue([{ suggestedReminders: [proposal] }]);
+    const plan = await answerQuestion(q, { optionId: null, text: null, skip: true }, ctx);
+    expect(plan.reply).toBe(SKIP_REPLY);
+    expect(plan.question).toMatchObject({ kind: "offer_reminder", context: { reminders: [proposal] } });
+  });
+
+  it("withDate adds a date once, and never past 3", () => {
+    const d = (title: string) => ({ title, startAt: "2027-01-05T00:00:00+05:30", allDay: true });
+    expect(withDate([d("a")], d("a"))).toEqual([d("a")]);
+    expect(withDate([d("a")], d("b"))).toEqual([d("a"), d("b")]);
+    expect(withDate([d("a"), d("b"), d("c")], d("e"))).toHaveLength(3);
   });
 });
 
@@ -240,9 +358,9 @@ describe("date_pick: AM/PM as round 2", () => {
     const spec = round1.question!;
     const round2 = question({ kind: "date_pick", question: spec.question, options: spec.options, context: spec.context, rounds: spec.rounds });
     const plan = await answerQuestion(round2, { optionId: "d2", text: null }, ctx);
-    const update = fake.ops.find((o) => o.table === items);
+    const update = fake.ops.find((o) => o.table === items && o.kind === "update");
     expect(argsOf(update, "set")?.[0]).toEqual({
-      suggestedReminder: { title: "Dentist", startAt: "2026-12-14T20:00:00+05:30", allDay: false },
+      suggestedReminders: [{ title: "Dentist", startAt: "2026-12-14T20:00:00+05:30", allDay: false }],
     });
     expect(plan.reply).toBeNull();
     expect(plan.question).toMatchObject({ kind: "offer_reminder" });
@@ -320,16 +438,15 @@ describe("date_pick: round-2 AM/PM question closed without an answer", () => {
     },
   });
 
-  it("the safe default puts the chosen day on the item, all-day, only if closed unanswered and no reminder is set", () => {
+  it("the safe default adds the chosen day to the item, all-day, only if closed unanswered and that date isn't there yet", () => {
     const [update] = SAFE_DEFAULT_ACTIONS.date_pick(fake.db as never, round2) as unknown as { __op: import("@/test/fake-db").Op }[];
     const op = update.__op;
     expect(op.table).toBe(items);
-    expect(argsOf(op, "set")?.[0]).toEqual({
-      suggestedReminder: { title: "Dentist", startAt: "2026-12-14T00:00:00+05:30", allDay: true },
-    });
+    const set = renderSql((argsOf(op, "set")?.[0] as { suggestedReminders: unknown }).suggestedReminders);
+    expect(set.params).toEqual([JSON.stringify([{ title: "Dentist", startAt: "2026-12-14T00:00:00+05:30", allDay: true }])]);
     const where = renderSql(argsOf(op, "where")?.[0]);
     expect(where.sql).toContain('"items"."user_id" = $');
-    expect(where.sql).toContain('"items"."suggested_reminder" is null');
+    expect(where.sql).toContain('not ("items"."suggested_reminders" @>');
     expect(where.sql).toMatch(/exists \(select 1 from "conversation_questions" where .*"status" in/);
     expect(where.params).toEqual(expect.arrayContaining(["item-1", USER, round2.id, "superseded", "expired", "cancelled"]));
   });
@@ -372,8 +489,8 @@ describe("link_note", () => {
     priority: "low",
     entities: [],
     action_items: [],
-    suggested_reminder: null,
-    date_question: null,
+    suggested_reminders: [],
+    date_questions: [],
   };
 
   it("adds the user's note, re-runs understand and replies with the updated Saved message", async () => {
@@ -415,8 +532,8 @@ describe("voice_check", () => {
     itemId: "item-1",
     transcript: "pay the bill by the 5th",
     title: "Pay the bill",
-    dateQuestion: null,
-    suggestedReminder: null,
+    dateQuestions: [],
+    suggestedReminders: [],
   };
   const confirm = question({
     kind: "voice_check",
@@ -436,8 +553,8 @@ describe("voice_check", () => {
     priority: "high",
     entities: [],
     action_items: [],
-    suggested_reminder: null,
-    date_question: null,
+    suggested_reminders: [],
+    date_questions: [],
   };
 
   it("Looks right: keeps the transcript", async () => {
@@ -448,7 +565,7 @@ describe("voice_check", () => {
   it("Looks right: then offers the reminder the voice note had", async () => {
     claimOk();
     const reminder = { title: "Pay the bill", startAt: "2026-12-20T00:00:00+05:30", allDay: true };
-    const q = question({ ...confirm, context: { ...voiceCtx, stage: "confirm", suggestedReminder: reminder } });
+    const q = question({ ...confirm, context: { ...voiceCtx, stage: "confirm", suggestedReminders: [reminder] } });
     const plan = await answerQuestion(q, { optionId: "yes", text: null }, ctx);
     expect(plan.reply).toBeNull();
     expect(plan.question?.kind).toBe("offer_reminder");
@@ -463,16 +580,20 @@ describe("voice_check", () => {
 
   it("the typed text re-runs the text pipeline and updates the same item", async () => {
     claimOk();
-    mocks.classifyIntent.mockResolvedValue({
+    mocks.analyzeText.mockResolvedValue({
       intent: "save_note",
       raw: { intent: "save_note", confidence: 0.9, alternative: "reminder" },
+      understanding: understood,
     });
-    mocks.understand.mockResolvedValue(understood);
 
     const plan = await answerQuestion(retype, { optionId: null, text: " pay the electricity bill " }, ctx);
 
-    expect(mocks.classifyIntent).toHaveBeenCalledWith("pay the electricity bill");
-    expect(mocks.understand).toHaveBeenCalledWith("pay the electricity bill", expect.objectContaining({ sourceLabel: expect.stringContaining("voice") }));
+    // ONE call: intent + understanding together.
+    expect(mocks.analyzeText).toHaveBeenCalledExactlyOnceWith(
+      "pay the electricity bill",
+      expect.objectContaining({ sourceLabel: expect.stringContaining("voice") }),
+    );
+    expect(mocks.understand).not.toHaveBeenCalled();
     const itemOps = fake.ops.filter((o) => o.table === items);
     expect(itemOps.map((o) => o.kind)).toEqual(["update"]); // never a second item
     const update = itemOps[0];
@@ -486,7 +607,7 @@ describe("voice_check", () => {
     claimOk();
     const { AiQuotaExhaustedError } = await import("@/lib/ai/rate-limit");
     const { AI_LIMIT_REPLY } = await import("@/lib/ingest/item");
-    mocks.classifyIntent.mockRejectedValue(new AiQuotaExhaustedError("fast"));
+    mocks.analyzeText.mockRejectedValue(new AiQuotaExhaustedError("fast"));
 
     const plan = await answerQuestion(retype, { optionId: null, text: "pay the electricity bill" }, ctx);
 
@@ -498,9 +619,10 @@ describe("voice_check", () => {
 
   it("typed text that is a question archives the voice item and handles the intent", async () => {
     claimOk();
-    mocks.classifyIntent.mockResolvedValue({
+    mocks.analyzeText.mockResolvedValue({
       intent: "question",
       raw: { intent: "question", confidence: 0.9, alternative: "save_note" },
+      understanding: null,
     });
     const plan = await answerQuestion(retype, { optionId: null, text: "what is the wifi password?" }, ctx);
     expect(plan).toEqual({ reply: QUESTION_REPLY });
@@ -511,6 +633,6 @@ describe("voice_check", () => {
 
   it("after two unusable replies the transcript is kept", async () => {
     const plan = await answerQuestion(question({ ...confirm, rounds: 2 }), { optionId: null, text: "hmm" }, ctx);
-    expect(plan).toEqual({ reply: ROUNDS_EXHAUSTED_REPLY.voice_check });
+    expect(plan).toEqual({ reply: ROUNDS_EXHAUSTED_REPLY.voice_check, question: null });
   });
 });

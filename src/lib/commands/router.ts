@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { CalendarDisconnectedError, describeGoogleError, getAccessToken, revoke } from "@/lib/calendar/client";
 import { createConnectToken } from "@/lib/calendar/connect-tokens";
-import { createReminderForItem, itemReminderReply, latestRemindableItem } from "@/lib/calendar/item-reminder";
+import { createRemindersForItem, itemRemindersReply, latestRemindableItem } from "@/lib/calendar/item-reminder";
 import { formatDate, formatReminderTime } from "@/lib/calendar/event";
 import { connectUrl } from "@/lib/calendar/oauth";
 import { getDb } from "@/lib/db/client";
@@ -27,8 +27,8 @@ export type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
 
 export type CommandResult = {
   reply: string;
-  /** Set when a reminder row was created; the caller emits "reminder/created" after replying. */
-  reminderCreatedId?: string;
+  /** Reminder rows created (or still pending); the caller emits "reminder/created" for each after replying. */
+  reminderCreatedIds?: string[];
 };
 
 export const TEST_REMINDER_TITLE = "Nexus test reminder";
@@ -43,7 +43,7 @@ export function helpText(channel: ChannelName): string {
     `• ${c("calendar status")} — show which account is linked`,
     `• ${c("disconnect calendar")} — unlink it`,
     `• ${c("test reminder")} — add a test event 3 minutes from now`,
-    `• ${c("remind")} — add the last date I found to your calendar`,
+    `• ${c("remind")} — add the last dates I found to your calendar`,
     `• ${c("help")} — this list`,
     "",
     "When I ask you a question:",
@@ -145,15 +145,16 @@ export async function runCommand(command: CommandName, ctx: { userId: string }):
         .returning({ id: reminders.id });
       return {
         reply: `Test reminder saved for ${formatReminderTime(startAt, timezone, false)}. Adding it to Google Calendar…`,
-        reminderCreatedId: row.id,
+        reminderCreatedIds: [row.id],
       };
     }
 
     case "remind": {
-      // For when the offer_reminder question expired or was skipped.
-      const itemId = await latestRemindableItem(userId);
-      if (!itemId) return { reply: NOTHING_TO_REMIND_REPLY };
-      return itemReminderReply(await createReminderForItem(userId, itemId));
+      // For when the offer_reminder question expired or was skipped: every date of the
+      // latest item that isn't on the calendar yet.
+      const found = await latestRemindableItem(userId);
+      if (!found) return { reply: NOTHING_TO_REMIND_REPLY };
+      return itemRemindersReply(await createRemindersForItem(userId, found.itemId, found.dates));
     }
 
     case "help":

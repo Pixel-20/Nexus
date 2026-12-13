@@ -56,11 +56,12 @@ const VALID = {
     { name: "IIT Roorkee", type: "org" },
   ],
   action_items: ["Register for GATE 2027"],
-  suggested_reminder: { title: "GATE registration deadline", startAt: "2026-12-19T00:00:00+05:30", allDay: true },
-  date_question: null,
+  suggested_reminders: [{ title: "GATE registration deadline", startAt: "2026-12-19T00:00:00+05:30", allDay: true }],
+  date_questions: [],
 };
 
 const DATE_QUESTION = {
+  title: "Exam",
   question: "Which 5th is the exam?",
   options: [
     { label: "5 Jan", startAt: "2027-01-05T00:00:00+05:30", allDay: true },
@@ -199,7 +200,7 @@ describe("understand", () => {
   it("rejects a reminder date without an offset (retried)", async () => {
     generateContent
       .mockResolvedValueOnce(
-        reply({ ...VALID, suggested_reminder: { title: "x", startAt: "2026-12-19T18:00:00", allDay: false } }),
+        reply({ ...VALID, suggested_reminders: [{ title: "x", startAt: "2026-12-19T18:00:00", allDay: false }] }),
       )
       .mockResolvedValueOnce(reply(VALID));
     await understand("x", ctx);
@@ -208,30 +209,87 @@ describe("understand", () => {
 
   it("drops a suggested reminder that is in the past", async () => {
     generateContent.mockResolvedValueOnce(
-      reply({ ...VALID, suggested_reminder: { title: "old", startAt: "2026-12-01T10:00:00+05:30", allDay: false } }),
+      reply({ ...VALID, suggested_reminders: [{ title: "old", startAt: "2026-12-01T10:00:00+05:30", allDay: false }] }),
     );
-    expect((await understand("x", ctx)).suggested_reminder).toBeNull();
+    expect((await understand("x", ctx)).suggested_reminders).toEqual([]);
   });
 
-  it("forces suggested_reminder to null when there is a date_question", async () => {
-    generateContent.mockResolvedValueOnce(reply({ ...VALID, date_question: DATE_QUESTION }));
-    const result = await understand("exam on the 5th", ctx);
-    expect(result.date_question).toEqual(DATE_QUESTION);
-    expect(result.suggested_reminder).toBeNull();
-  });
-
-  it("drops a date_question left with fewer than 2 future options (and still suggests no date)", async () => {
+  it("drops a date question left with fewer than 2 future options (and still suggests no date)", async () => {
     const dq = { ...DATE_QUESTION, options: [DATE_QUESTION.options[0], { label: "5 Dec", startAt: "2026-12-05T00:00:00+05:30", allDay: true }] };
-    generateContent.mockResolvedValueOnce(reply({ ...VALID, suggested_reminder: null, date_question: dq }));
+    generateContent.mockResolvedValueOnce(reply({ ...VALID, suggested_reminders: [], date_questions: [dq] }));
     const result = await understand("x", ctx);
-    expect(result.date_question).toBeNull();
-    expect(result.suggested_reminder).toBeNull();
+    expect(result.date_questions).toEqual([]);
+    expect(result.suggested_reminders).toEqual([]);
   });
 
   it("does not retry API errors (Inngest retries the step)", async () => {
     generateContent.mockRejectedValueOnce(Object.assign(new Error("503 overloaded"), { status: 503 }));
     await expect(understand("x", ctx)).rejects.toThrow("503");
     expect(generateContent).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("multiple dates", () => {
+  const date = (title: string, startAt: string, allDay = true) => ({ title, startAt, allDay });
+  const PROPOSAL = date("Submit research proposal", "2026-12-15T00:00:00+05:30");
+  const MOVIES = date("Movies", "2026-12-18T00:00:00+05:30");
+
+  it("two dates → two reminders, each with its own title", async () => {
+    generateContent.mockResolvedValueOnce(
+      reply({
+        ...VALID,
+        summary: "Submit the major project research proposal on the 15th and go to the movies on the 18th.",
+        suggested_reminders: [PROPOSAL, MOVIES],
+      }),
+    );
+    const result = await understand("submit major project research proposal on 15th dec, movies on 18th", ctx);
+    expect(result.suggested_reminders).toEqual([PROPOSAL, MOVIES]);
+    expect(result.date_questions).toEqual([]);
+  });
+
+  it("one ambiguous + one clear date: the clear one is suggested, the other asked", async () => {
+    generateContent.mockResolvedValueOnce(reply({ ...VALID, suggested_reminders: [PROPOSAL], date_questions: [DATE_QUESTION] }));
+    const result = await understand("proposal on 15 Dec, exam on the 5th", ctx);
+    expect(result.suggested_reminders).toEqual([PROPOSAL]);
+    expect(result.date_questions).toEqual([DATE_QUESTION]);
+  });
+
+  it("keeps at most 3 dates, clear ones first", async () => {
+    const four = ["15", "16", "17", "18"].map((d) => date(`Thing ${d}`, `2026-12-${d}T00:00:00+05:30`));
+    generateContent.mockResolvedValueOnce(reply({ ...VALID, suggested_reminders: four, date_questions: [DATE_QUESTION] }));
+    const result = await understand("x", ctx);
+    expect(result.suggested_reminders.map((r) => r.title)).toEqual(["Thing 15", "Thing 16", "Thing 17"]);
+    expect(result.date_questions).toEqual([]);
+
+    generateContent.mockResolvedValueOnce(reply({ ...VALID, suggested_reminders: four.slice(0, 2), date_questions: [DATE_QUESTION, DATE_QUESTION] }));
+    const mixed = await understand("x", ctx);
+    expect(mixed.suggested_reminders).toHaveLength(2);
+    expect(mixed.date_questions).toHaveLength(1);
+  });
+
+  it("drops a repeated date for the same thing", async () => {
+    generateContent.mockResolvedValueOnce(reply({ ...VALID, suggested_reminders: [PROPOSAL, PROPOSAL, MOVIES] }));
+    expect((await understand("x", ctx)).suggested_reminders).toEqual([PROPOSAL, MOVIES]);
+  });
+
+  it("the date guards run on each date separately", async () => {
+    // Today is Saturday: "badminton on Saturday" is ambiguous; the proposal date is not.
+    const badminton = date("Badminton", "2026-12-19T00:00:00+05:30");
+    generateContent.mockResolvedValueOnce(reply({ ...VALID, suggested_reminders: [PROPOSAL, badminton] }));
+    const result = await understand("submit proposal on 15 Dec, badminton on Saturday", ctx);
+    expect(result.suggested_reminders).toEqual([PROPOSAL]);
+    expect(result.date_questions).toHaveLength(1);
+    expect(result.date_questions[0]).toMatchObject({ title: "Badminton", question: "Today or next Saturday?" });
+  });
+
+  it("a bare hour only goes with the timed date at that hour, never an all-day one", async () => {
+    const dentist = date("Dentist", "2026-12-13T20:00:00+05:30", false);
+    generateContent.mockResolvedValueOnce(reply({ ...VALID, suggested_reminders: [dentist, PROPOSAL] }));
+    const result = await understand("dentist tomorrow at 8, proposal due 15 Dec", ctx);
+    expect(result.suggested_reminders).toEqual([PROPOSAL]);
+    expect(result.date_questions).toHaveLength(1);
+    expect(result.date_questions[0].title).toBe("Dentist");
+    expect(result.date_questions[0].options.map((o) => o.label)).toEqual(["8:00 AM", "8:00 PM"]);
   });
 });
 
@@ -246,8 +304,8 @@ describe("summary describes only the user's content", () => {
         content_kind: "task",
         entities: [],
         action_items: ["Submit the form"],
-        suggested_reminder: null,
-        date_question: DATE_QUESTION,
+        suggested_reminders: [],
+        date_questions: [DATE_QUESTION],
       }),
     );
     const result = await understand("submit form by the 5th", { ...ctx, sourceLabel: "WhatsApp note written by the user", url: null });
@@ -257,12 +315,13 @@ describe("summary describes only the user's content", () => {
       "The summary describes the saved content for the user. Never mention missing information, ambiguity, clarification, reminders or what Nexus will do. Never add advice, opinions, encouragement or facts that are not in the content.",
     );
     expect(prompt).toContain(SUMMARY_CONTENT_RULE);
+    expect(prompt).toContain('Never write "The user…" or refer to the user at all: restate the content itself');
     expect(result.summary).toBe("Submit the form by the 5th.");
     expectContentOnlySummary(result.summary);
   });
 
   it("no mocked model response used in these tests has a summary about Nexus's reasoning", async () => {
-    for (const fixture of [VALID, { ...VALID, date_question: DATE_QUESTION, suggested_reminder: null }]) {
+    for (const fixture of [VALID, { ...VALID, date_questions: [DATE_QUESTION], suggested_reminders: [] }]) {
       generateContent.mockResolvedValueOnce(reply(fixture));
       expectContentOnlySummary((await understand("x", ctx)).summary);
     }
@@ -282,6 +341,7 @@ describe("cleanDateQuestion", () => {
   it("keeps at most 3 distinct future options", () => {
     const opt = (startAt: string) => ({ label: startAt, startAt, allDay: true });
     const dq = {
+      title: "Exam",
       question: "Which?",
       options: [
         opt("2027-01-05T00:00:00+05:30"),
@@ -302,8 +362,9 @@ describe("cleanDateQuestion", () => {
 });
 
 describe("understandingSchema", () => {
-  it("accepts a null suggested_reminder and rejects unknown entity types", () => {
-    expect(understandingSchema.safeParse({ ...VALID, suggested_reminder: null }).success).toBe(true);
+  it("accepts no dates and rejects unknown entity types", () => {
+    expect(understandingSchema.safeParse({ ...VALID, suggested_reminders: [], date_questions: [] }).success).toBe(true);
+    expect(understandingSchema.safeParse({ ...VALID, suggested_reminders: null }).success).toBe(false);
     expect(understandingSchema.safeParse({ ...VALID, entities: [{ name: "x", type: "animal" }] }).success).toBe(false);
     expect(understandingSchema.safeParse({ ...VALID, title: "  " }).success).toBe(false);
     const missing: Record<string, unknown> = { ...VALID };
@@ -335,10 +396,12 @@ describe("prompts", () => {
   it("system prompt states the rules", () => {
     const p = buildSystemPrompt(NOW, TZ);
     expect(p).toContain("<content>");
-    expect(p).toMatch(/whenever the content or note names a specific future day or date .* even with no time of day/);
+    expect(p).toMatch(/every distinct future day or date the content or note names .* at most 3, .* even with no time of day/);
+    expect(p).toContain("Each date gets its own title: what happens on that date in a few words, specific to it");
+    expect(p).toContain("suggested_reminders and date_questions together hold at most 3 dates");
     expect(p).toContain("A weekday means the next upcoming one. Exception: if today (see above) is that same weekday");
     expect(p).toContain("No time of day → allDay true");
-    expect(p).toContain("Leave it null only when no day or date is mentioned at all");
+    expect(p).toContain("[] when no day or date is mentioned at all");
     expect(p).toMatch(/high for deadlines, money .* exams and interviews/);
     expect(p).toContain("under about 40 words: exactly ONE sentence that restates it clearly");
     expect(p).toContain("2 to 4 complete sentences (never a single long sentence) on what it is and what matters in it, never more than 90 words");

@@ -1,5 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import type { Metadata } from "next";
+import { connection } from "next/server";
 import { Suspense } from "react";
 import { peekConnectToken } from "@/lib/calendar/connect-tokens";
 import { getDb } from "@/lib/db/client";
@@ -42,6 +43,9 @@ function accountLabel(user: { channel: "whatsapp" | "telegram"; externalId: stri
 }
 
 async function ConnectBody({ searchParams }: { searchParams: SearchParams }) {
+  // Request-time only (cacheComponents): the token check reads the clock and the DB, so wait for the
+  // real request before anything time-dependent runs. Inside the page's <Suspense> boundary.
+  await connection();
   const { t } = await searchParams;
   const token = typeof t === "string" ? t : null;
   const userId = token ? await peekConnectToken(token) : null;

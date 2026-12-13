@@ -107,7 +107,7 @@ describe("typed dates for date_pick", () => {
     expect(call.config.systemInstruction).toContain("Sun 13 Dec 2026");
 
     expect(argsOf(itemUpdate(), "set")?.[0]).toEqual({
-      suggestedReminder: { title: "Submit form", startAt: "2027-06-05T00:00:00+05:30", allDay: true },
+      suggestedReminders: [{ title: "Submit form", startAt: "2027-06-05T00:00:00+05:30", allDay: true }],
     });
     expect(plan).toMatchObject({
       reply: null,
@@ -127,7 +127,7 @@ describe("typed dates for date_pick", () => {
     generateContent.mockResolvedValueOnce(dateReply("2027-01-05T00:00:00+05:30"));
     claimOk();
     const { plan } = await typeReply(datePick(), "next month");
-    expect(argsOf(itemUpdate(), "set")?.[0]).toMatchObject({ suggestedReminder: { startAt: "2027-01-05T00:00:00+05:30" } });
+    expect(argsOf(itemUpdate(), "set")?.[0]).toMatchObject({ suggestedReminders: [{ startAt: "2027-01-05T00:00:00+05:30" }] });
     expect(plan?.question?.question).toBe("📅 Got it: Tue 5 Jan. Add it to your Google Calendar?");
   });
 
@@ -159,7 +159,7 @@ describe("typed dates for date_pick", () => {
     expect(first.plan?.question?.rounds).toBe(2);
 
     const second = await typeReply(datePick(2), "zzz");
-    expect(second.plan).toEqual({ reply: ROUNDS_EXHAUSTED_REPLY.date_pick });
+    expect(second.plan).toEqual({ reply: ROUNDS_EXHAUSTED_REPLY.date_pick, question: null });
     expect(itemUpdate()).toBeUndefined();
     // The safe default closed it as cancelled.
     expect(argsOf(fake.batches.at(-1)?.[0], "set")?.[0]).toMatchObject({ status: "cancelled" });

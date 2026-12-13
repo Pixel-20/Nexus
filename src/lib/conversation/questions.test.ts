@@ -241,7 +241,20 @@ describe("round-2 AM/PM date_pick keeps the chosen day", () => {
         fallbackDay: { startAt: "2026-12-14T00:00:00+05:30", allDay: true },
       },
     });
-  const keptDay = { suggestedReminder: { title: "Dentist", startAt: "2026-12-14T00:00:00+05:30", allDay: true } };
+  const keptDay = { title: "Dentist", startAt: "2026-12-14T00:00:00+05:30", allDay: true };
+
+  /** The day is appended to the item's dates, only if it has none for this title and has room. */
+  function expectKeepsDay(keep: Parameters<typeof argsOf>[0]) {
+    const set = argsOf(keep, "set")?.[0] as { suggestedReminders: unknown };
+    const appended = renderSql(set.suggestedReminders);
+    expect(appended.sql).toContain('"suggested_reminders" ||');
+    expect(appended.params).toEqual([JSON.stringify([keptDay])]);
+    const where = renderSql(argsOf(keep, "where")?.[0]);
+    expect(where.sql).toContain("not (");
+    expect(where.sql).toContain("@>");
+    expect(where.sql).toContain("jsonb_array_length");
+    expect(where.params).toEqual(expect.arrayContaining(["item-1", USER, JSON.stringify([{ title: "Dentist" }]), 3]));
+  }
 
   it("on expiry: close, then the all-day day on the item, in one batch", async () => {
     fake.queue([{ ...amPm(), expiresAt: new Date("2026-12-13T09:59:00Z") }]);
@@ -249,7 +262,7 @@ describe("round-2 AM/PM date_pick keeps the chosen day", () => {
     const [close, keep] = fake.batches[0];
     expect(argsOf(close, "set")?.[0]).toMatchObject({ status: "expired" });
     expect(keep.table).toBe(items);
-    expect(argsOf(keep, "set")?.[0]).toEqual(keptDay);
+    expectKeepsDay(keep);
   });
 
   it("when superseded by a new question: same, before the insert", async () => {
@@ -258,7 +271,7 @@ describe("round-2 AM/PM date_pick keeps the chosen day", () => {
     await q.openQuestion(USER, spec, NOW);
     const [close, keep, insert] = fake.batches[0];
     expect(argsOf(close, "set")?.[0]).toMatchObject({ status: "superseded" });
-    expect(argsOf(keep, "set")?.[0]).toEqual(keptDay);
+    expectKeepsDay(keep);
     expect(insert.kind).toBe("insert");
   });
 });

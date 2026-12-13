@@ -140,17 +140,31 @@ const BARE_HOUR = [
 
 /** The hour (1–12) of a bare "at 8" / "8 baje" with nothing saying am or pm; null otherwise. */
 export function findBareHour(text: string): number | null {
-  if (AM_PM.test(text) || TWENTY_FOUR_HOUR.test(text) || TIME_OF_DAY_CLUES.test(text)) return null;
+  return findBareHours(text)[0] ?? null;
+}
+
+/** Every bare hour in the text (see findBareHour), in pattern order; [] when anything settles am/pm. */
+export function findBareHours(text: string): number[] {
+  if (AM_PM.test(text) || TWENTY_FOUR_HOUR.test(text) || TIME_OF_DAY_CLUES.test(text)) return [];
+  const hours: number[] = [];
   for (const re of BARE_HOUR) {
-    const m = re.exec(text);
-    if (m) return Number(m[1]);
+    for (const m of text.matchAll(new RegExp(re.source, `${re.flags}g`))) {
+      const hour = Number(m[1]);
+      if (!hours.includes(hour)) hours.push(hour);
+    }
   }
-  return null;
+  return hours;
 }
 
 // ---------- the guards ----------
 
-type Ctx = { now: Date; timeZone: string };
+/**
+ * multipleDates: the text holds several dates, each guarded on its own. Then
+ * a bare hour only applies to a timed date at that hour (8:00 or 20:00 for
+ * "at 8"), never to an all-day one: which date it belongs to is unknown.
+ */
+type Ctx = { now: Date; timeZone: string; multipleDates?: boolean };
+export type GuardOptions = { multipleDates?: boolean };
 
 /** The reminder moved to another day, keeping its time of day (or all-day). */
 function onDay(reminder: SuggestedReminder, isoDate: string, timeZone: string): Pick<DateOption, "startAt" | "allDay"> {
@@ -229,9 +243,10 @@ export function guardNextWeekdaySoon(text: string, reminder: SuggestedReminder, 
  * morning/evening clue: 8:00 AM or 8:00 PM on the day the model resolved.
  */
 export function guardBareHour(text: string, reminder: SuggestedReminder, ctx: Ctx): GuardDateQuestion | null {
-  const hour = findBareHour(text);
   const day = reminderDate(reminder, ctx.timeZone);
-  if (hour === null || !day) return null;
+  if (!day) return null;
+  const hour = ctx.multipleDates ? bareHourOf(text, reminder, ctx.timeZone) : findBareHour(text);
+  if (hour === null) return null;
   const amHour = hour % 12; // 12 am = 00:00
   return {
     question: `${hour} in the morning or the evening?`,
@@ -242,6 +257,13 @@ export function guardBareHour(text: string, reminder: SuggestedReminder, ctx: Ct
   };
 }
 
+/** With several dates: the bare hour that matches this timed date's hour (8 for 8:00 or 20:00), else null. */
+function bareHourOf(text: string, reminder: SuggestedReminder, timeZone: string): number | null {
+  if (reminder.allDay) return null;
+  const { hour } = localParts(new Date(reminder.startAt), timeZone);
+  return findBareHours(text).find((h) => h % 12 === hour % 12) ?? null;
+}
+
 /**
  * Runs the guards in order (a, b, c; the first that fires wins). Nothing
  * happens without a suggested reminder, or if the model already asked. A
@@ -249,12 +271,12 @@ export function guardBareHour(text: string, reminder: SuggestedReminder, ctx: Ct
  * "at 8" said at 10 am today can only mean 8 pm); with none, the model's
  * reminder stands (later checks drop it if it is past).
  */
-export function applyDateGuards(input: GuardInput, now: Date, timeZone: string): GuardResult {
+export function applyDateGuards(input: GuardInput, now: Date, timeZone: string, opts: GuardOptions = {}): GuardResult {
   const unchanged: GuardResult = { suggestedReminder: input.suggestedReminder, dateQuestion: input.dateQuestion, guard: null };
   const reminder = input.suggestedReminder;
   if (!reminder || input.dateQuestion || !input.text.trim()) return unchanged;
 
-  const ctx = { now, timeZone };
+  const ctx: Ctx = { now, timeZone, multipleDates: opts.multipleDates };
   const guards: [GuardName, typeof guardTodayWeekday][] = [
     ["today_weekday", guardTodayWeekday],
     ["next_weekday_soon", guardNextWeekdaySoon],
@@ -282,9 +304,15 @@ function settle(name: GuardName, q: GuardDateQuestion, reminder: SuggestedRemind
  * ("next Monday at 8" → which Monday → then 8 AM or 8 PM). Same outcomes as
  * applyDateGuards: a question, the single future option, or unchanged.
  */
-export function applyBareHourGuard(text: string, reminder: SuggestedReminder, now: Date, timeZone: string): GuardResult {
+export function applyBareHourGuard(
+  text: string,
+  reminder: SuggestedReminder,
+  now: Date,
+  timeZone: string,
+  opts: GuardOptions = {},
+): GuardResult {
   const unchanged: GuardResult = { suggestedReminder: reminder, dateQuestion: null, guard: null };
-  const ctx = { now, timeZone };
+  const ctx: Ctx = { now, timeZone, multipleDates: opts.multipleDates };
   const q = text.trim() ? guardBareHour(text, reminder, ctx) : null;
   return (q && settle("bare_hour", q, reminder, ctx)) ?? unchanged;
 }

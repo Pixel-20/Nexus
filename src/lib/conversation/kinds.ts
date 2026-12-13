@@ -2,7 +2,7 @@ import type { IntentResult } from "@/lib/ai/intent";
 import { clampChars } from "@/lib/ai/prompt";
 import type { DateQuestion } from "@/lib/ai/understand";
 import { formatReminderTime } from "@/lib/calendar/event";
-import type { SuggestedReminder } from "@/lib/db/schema";
+import { MAX_SUGGESTED_REMINDERS, type SuggestedReminder } from "@/lib/db/schema";
 import type { IngestSource, NonNoteIntent } from "@/lib/ingest/item";
 import type { Question, QuestionOption, QuestionSpec } from "./match";
 
@@ -60,18 +60,72 @@ export const YES_NO_REMINDER_OPTIONS: QuestionOption[] = [
   { id: "no", label: "No thanks" },
 ];
 
-export type OfferReminderContext = { inboundMessageId: string; itemId: string; reminder: SuggestedReminder };
+export type OfferReminderContext = {
+  inboundMessageId: string;
+  itemId: string;
+  /** The dates offered, in the order shown (option "r<n>" = the n-th). */
+  reminders: SuggestedReminder[];
+  /** Questions opened before multiple dates held one date here. */
+  reminder?: SuggestedReminder;
+};
 
-/** `lead` is "Found a date" after saving, "Got it" after the user picked the date. */
-export function offerReminderSpec(ctx: OfferReminderContext, timezone: string, lead = "Found a date"): QuestionSpec {
-  const r = ctx.reminder;
-  const when = formatReminderTime(new Date(r.startAt), timezone, r.allDay);
+/** The dates an offer_reminder question offered (old questions: the single `reminder`). */
+export function offeredReminders(c: Partial<OfferReminderContext>): SuggestedReminder[] {
+  if (Array.isArray(c.reminders)) return c.reminders;
+  return c.reminder ? [c.reminder] : [];
+}
+
+/**
+ * The dates the answer picks: "yes" = all of them ("Add all" / "Add reminder"),
+ * "r<n>" = the n-th only, anything else (e.g. "no") = none.
+ */
+export function chosenReminders(c: Partial<OfferReminderContext>, optionId: string): SuggestedReminder[] {
+  const offered = offeredReminders(c);
+  if (optionId === "yes") return offered;
+  const m = /^r([1-9])$/.exec(optionId);
+  const one = m ? offered[Number(m[1]) - 1] : undefined;
+  return one ? [one] : [];
+}
+
+/**
+ * One date: "📅 Found a date: Tue 15 Dec. Add it to your Google Calendar?"
+ * [Add reminder] [No thanks] (`lead` is "Got it" after the user picked the date).
+ * 2–3 dates: a numbered list, "Add to your calendar?" and
+ * [Add all] [1 only] [2 only] (…) [No thanks]. More buttons than the channel
+ * allows (WhatsApp: 3) are shown as a numbered list by renderQuestion.
+ */
+export function offerReminderSpec(
+  ctx: { inboundMessageId: string; itemId: string; reminders: SuggestedReminder[] },
+  timezone: string,
+  lead = "Found a date",
+): QuestionSpec {
+  const reminders = ctx.reminders.slice(0, MAX_SUGGESTED_REMINDERS);
+  const context: OfferReminderContext = { inboundMessageId: ctx.inboundMessageId, itemId: ctx.itemId, reminders };
+  const when = (r: SuggestedReminder) => formatReminderTime(new Date(r.startAt), timezone, r.allDay);
+  if (reminders.length <= 1) {
+    const r = reminders[0];
+    return {
+      kind: "offer_reminder",
+      question: `📅 ${lead}: ${r ? when(r) : "no date"}. Add it to your Google Calendar?`,
+      options: YES_NO_REMINDER_OPTIONS,
+      context,
+    };
+  }
+  const list = reminders.map((r, i) => `${i + 1}) ${oneLine(r.title)} — ${when(r)}`).join("\n");
   return {
     kind: "offer_reminder",
-    question: `📅 ${lead}: ${when}. Add it to your Google Calendar?`,
-    options: YES_NO_REMINDER_OPTIONS,
-    context: ctx,
+    question: `📅 Found ${reminders.length} dates:\n${list}\nAdd to your calendar?`,
+    options: [
+      { id: "yes", label: "Add all" },
+      ...reminders.map((_, i) => ({ id: `r${i + 1}`, label: `${i + 1} only` })),
+      { id: "no", label: "No thanks" },
+    ],
+    context,
   };
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
 }
 
 // ---------- date_pick ----------
@@ -85,6 +139,10 @@ export type DatePickContext = {
   /** What the user wrote, so a typed answer ("June") can be combined with it ("by the 5th"). */
   originalText?: string;
   candidates: Record<string, DateCandidate>;
+  /** Other ambiguous dates from the same message, asked one at a time after this one. */
+  pending?: DateQuestion[];
+  /** The message has more than one date: the question names which one it is about. */
+  multipleDates?: boolean;
   /**
    * Set on the round-2 AM/PM question: the day already chosen, all-day. If the
    * question is skipped, ignored or expires, this goes on the item instead of
@@ -98,12 +156,21 @@ export const DATE_TYPE_HINT = "Tap an option or type a date (e.g. 'June' or '20 
 /** Enough of the original message to resolve a typed date; it is stored in the question's context. */
 export const MAX_ORIGINAL_TEXT_CHARS = 1000;
 
-/** Options "d1".."d3", labelled by us ("Fri 5 Jan, 8:00 PM" fits a 20-char button) rather than by the model. */
-export function datePickSpec(
-  base: { inboundMessageId: string; itemId: string; title: string; originalText: string },
-  dq: DateQuestion,
-  timezone: string,
-): QuestionSpec {
+export type DatePickBase = {
+  inboundMessageId: string;
+  itemId: string;
+  /** This date's own title ("Submit research proposal"). */
+  title: string;
+  originalText: string;
+  pending?: DateQuestion[];
+  multipleDates?: boolean;
+};
+
+/**
+ * Options "d1".."d3", labelled by us ("Fri 5 Jan, 8:00 PM" fits a 20-char button) rather than by the model.
+ * With several dates in the message, the question says which one it is about.
+ */
+export function datePickSpec(base: DatePickBase, dq: Pick<DateQuestion, "question" | "options">, timezone: string): QuestionSpec {
   const options: QuestionOption[] = [];
   const candidates: Record<string, DateCandidate> = {};
   dq.options.forEach((o, i) => {
@@ -111,8 +178,56 @@ export function datePickSpec(
     options.push({ id, label: formatReminderTime(new Date(o.startAt), timezone, o.allDay) });
     candidates[id] = { startAt: o.startAt, allDay: o.allDay };
   });
-  const context: DatePickContext = { ...base, originalText: base.originalText.slice(0, MAX_ORIGINAL_TEXT_CHARS), candidates };
-  return { kind: "date_pick", question: `${dq.question}\n${DATE_TYPE_HINT}`, options, context };
+  const context: DatePickContext = {
+    inboundMessageId: base.inboundMessageId,
+    itemId: base.itemId,
+    title: base.title,
+    originalText: base.originalText.slice(0, MAX_ORIGINAL_TEXT_CHARS),
+    candidates,
+    ...(base.pending?.length ? { pending: base.pending } : {}),
+    ...(base.multipleDates ? { multipleDates: true } : {}),
+  };
+  const about = base.multipleDates ? `📅 ${base.title.replace(/\s+/g, " ").trim()} — ` : "";
+  return { kind: "date_pick", question: `${about}${dq.question}\n${DATE_TYPE_HINT}`, options, context };
+}
+
+/**
+ * The date follow-up for a saved item: the first ambiguous date as a date_pick
+ * (the rest wait in its context, asked one at a time), else the offer for the
+ * clear dates, else nothing.
+ */
+export function dateFollowUp(
+  base: { inboundMessageId: string; itemId: string; originalText: string },
+  dateQuestions: readonly DateQuestion[],
+  reminders: readonly SuggestedReminder[],
+  timezone: string,
+  lead?: string,
+): QuestionSpec | null {
+  const [first, ...rest] = dateQuestions;
+  if (first) {
+    const multipleDates = dateQuestions.length + reminders.length > 1;
+    return datePickSpec({ ...base, title: first.title, pending: rest, multipleDates }, first, timezone);
+  }
+  if (reminders.length > 0) {
+    return offerReminderSpec({ inboundMessageId: base.inboundMessageId, itemId: base.itemId, reminders: [...reminders] }, timezone, lead);
+  }
+  return null;
+}
+
+/**
+ * After one date of a date_pick is settled (picked, skipped or given up on):
+ * the next pending ambiguous date, else the offer for every date now on the item.
+ */
+export function nextDateQuestion(
+  c: Pick<DatePickContext, "inboundMessageId" | "itemId" | "originalText" | "pending">,
+  itemDates: readonly SuggestedReminder[],
+  timezone: string,
+): QuestionSpec | null {
+  const base = { inboundMessageId: c.inboundMessageId, itemId: c.itemId, originalText: c.originalText ?? "" };
+  const pending = c.pending ?? [];
+  const [first, ...rest] = pending;
+  if (first) return datePickSpec({ ...base, title: first.title, pending: rest, multipleDates: true }, first, timezone);
+  return dateFollowUp(base, [], itemDates, timezone, "Got it");
 }
 
 // ---------- link_note ----------
@@ -151,8 +266,8 @@ export type VoiceCheckContext = {
   transcript: string;
   title: string;
   /** The follow-up the transcript would have asked, asked once the user confirms it. */
-  dateQuestion: DateQuestion | null;
-  suggestedReminder: SuggestedReminder | null;
+  dateQuestions: DateQuestion[];
+  suggestedReminders: SuggestedReminder[];
 };
 
 /** The transcript as one line, cut to `max` characters with "…". */
@@ -185,20 +300,22 @@ export function takesTextVerbatim(q: Pick<Question, "kind" | "options" | "contex
   return q.kind === "voice_check" && q.options.length === 0 && (q.context as Partial<VoiceCheckContext>).stage === "retype";
 }
 
-/** After the transcript is confirmed: the date question it would have asked, else the reminder offer. */
+/** After the transcript is confirmed: the date question(s) it would have asked, else the reminder offer. */
 export function voiceConfirmedFollowUp(c: VoiceCheckContext, timezone: string): QuestionSpec | null {
-  const base = { inboundMessageId: c.inboundMessageId, itemId: c.itemId };
-  if (c.dateQuestion) return datePickSpec({ ...base, title: c.title, originalText: c.transcript }, c.dateQuestion, timezone);
-  if (c.suggestedReminder) return offerReminderSpec({ ...base, reminder: c.suggestedReminder }, timezone);
-  return null;
+  // Questions opened before multiple dates held single fields.
+  const legacy = c as Partial<{ dateQuestion: DateQuestion | null; suggestedReminder: SuggestedReminder | null }>;
+  const dateQuestions = c.dateQuestions ?? (legacy.dateQuestion ? [{ ...legacy.dateQuestion, title: legacy.dateQuestion.title ?? c.title }] : []);
+  const reminders = c.suggestedReminders ?? (legacy.suggestedReminder ? [legacy.suggestedReminder] : []);
+  const base = { inboundMessageId: c.inboundMessageId, itemId: c.itemId, originalText: c.transcript };
+  return dateFollowUp(base, dateQuestions, reminders, timezone);
 }
 
 // ---------- choosing the follow-up after saving ----------
 
 /**
  * At most one question per message. Priority: what the message was
- * (intent_unclear) > what it is about (link_note) > which date (date_pick) >
- * whether to add the date (offer_reminder).
+ * (intent_unclear) > what it is about (link_note) > which date (date_pick,
+ * one ambiguous date at a time) > whether to add the dates (offer_reminder).
  */
 export function followUpQuestion(args: {
   inboundMessageId: string;
@@ -208,16 +325,11 @@ export function followUpQuestion(args: {
   intent: Pick<IntentResult, "intent" | "alternative"> | null;
   askIntent: boolean;
   linkNote: { needed: boolean; hint: string | null };
-  title: string;
-  dateQuestion: DateQuestion | null;
-  suggestedReminder: SuggestedReminder | null;
+  dateQuestions: readonly DateQuestion[];
+  suggestedReminders: readonly SuggestedReminder[];
 }): QuestionSpec | null {
   const base = { inboundMessageId: args.inboundMessageId, itemId: args.itemId };
   if (args.askIntent && args.intent) return intentUnclearSpec({ ...base, text: args.text }, args.intent);
   if (args.linkNote.needed) return linkNoteSpec({ ...base, hint: args.linkNote.hint });
-  if (args.dateQuestion) {
-    return datePickSpec({ ...base, title: args.title, originalText: args.text }, args.dateQuestion, args.timezone);
-  }
-  if (args.suggestedReminder) return offerReminderSpec({ ...base, reminder: args.suggestedReminder }, args.timezone);
-  return null;
+  return dateFollowUp({ ...base, originalText: args.text }, args.dateQuestions, args.suggestedReminders, args.timezone);
 }

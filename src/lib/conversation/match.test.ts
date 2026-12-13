@@ -84,8 +84,12 @@ describe("matchAnswer (text)", () => {
     expect(matchAnswer(intentQ, { text: "0" })).toEqual({ type: "invalid_number", max: 3 });
   });
 
-  it("treats a number as text for a free-text question", () => {
-    expect(matchAnswer(freeText, { text: "5" })).toEqual({ type: "unknown" });
+  it("treats a number as text for a free-text question (no model call)", () => {
+    expect(matchAnswer(freeText, { text: "5" })).toEqual({ type: "text" });
+  });
+
+  it("yes/no to a free-text question keeps the safe default (no model call)", () => {
+    for (const t of ["yes", "no", "ok", "nahi"]) expect(matchAnswer(freeText, { text: t })).toEqual({ type: "skip" });
   });
 
   it("matches an option label case-insensitively after trimming", () => {
@@ -106,8 +110,13 @@ describe("matchAnswer (text)", () => {
     }
   });
 
-  it("does not read yes/no as an option on other questions", () => {
-    expect(matchAnswer(intentQ, { text: "yes" })).toEqual({ type: "unknown" });
+  it("does not read yes as an option on other questions: it asks for the number (no model call)", () => {
+    expect(matchAnswer(intentQ, { text: "yes" })).toEqual({ type: "pick_number", max: 3 });
+    expect(matchAnswer(intentQ, { text: "ok 👍" })).toEqual({ type: "unknown" });
+  });
+
+  it("no on other questions declines: the safe default (no model call)", () => {
+    for (const t of ["no", "nope", "nahi"]) expect(matchAnswer(intentQ, { text: t })).toEqual({ type: "skip" });
   });
 
   it("recognises skip words on any question", () => {

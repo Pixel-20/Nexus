@@ -1,10 +1,10 @@
-import { and, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { z } from "zod";
 import { generateJson } from "@/lib/ai/gemini";
 import { fenceData } from "@/lib/ai/prompt";
 import { type Db, getDb } from "@/lib/db/client";
-import { conversationQuestions, items, users } from "@/lib/db/schema";
+import { conversationQuestions, items, MAX_SUGGESTED_REMINDERS, type SuggestedReminder, users } from "@/lib/db/schema";
 import { env } from "@/lib/env";
 import type { DatePickContext } from "./kinds";
 import {
@@ -58,8 +58,9 @@ const DEFAULT_CLOSED_STATUSES: QuestionStatus[] = ["superseded", "expired", "can
 /**
  * A round-2 AM/PM date_pick (context.fallbackDay) that closes without an
  * answer: the day already chosen goes on the item, all-day. It runs only if
- * this batch's close went through (the question is closed, not answered) and
- * the item has no reminder yet, so it never overwrites a picked time.
+ * this batch's close went through (the question is closed, not answered), the
+ * item has no date with this title yet (so it never overwrites a picked time)
+ * and still has room for one.
  */
 function keepFallbackDay(db: Db, q: Question): BatchItem<"pg">[] {
   const c = q.context as Partial<DatePickContext>;
@@ -69,11 +70,20 @@ function keepFallbackDay(db: Db, q: Question): BatchItem<"pg">[] {
     eq(conversationQuestions.userId, q.userId),
     inArray(conversationQuestions.status, DEFAULT_CLOSED_STATUSES),
   )})`;
+  const entry: SuggestedReminder = { title: c.title, startAt: c.fallbackDay.startAt, allDay: true };
   return [
     db
       .update(items)
-      .set({ suggestedReminder: { title: c.title, startAt: c.fallbackDay.startAt, allDay: true } })
-      .where(and(eq(items.id, c.itemId), eq(items.userId, q.userId), isNull(items.suggestedReminder), closedUnanswered)),
+      .set({ suggestedReminders: sql`${items.suggestedReminders} || ${JSON.stringify([entry])}::jsonb` })
+      .where(
+        and(
+          eq(items.id, c.itemId),
+          eq(items.userId, q.userId),
+          sql`not (${items.suggestedReminders} @> ${JSON.stringify([{ title: c.title }])}::jsonb)`,
+          sql`jsonb_array_length(${items.suggestedReminders}) < ${MAX_SUGGESTED_REMINDERS}`,
+          closedUnanswered,
+        ),
+      ),
   ];
 }
 
