@@ -24,6 +24,7 @@ Next.js 16 App Router · TypeScript (strict) · npm (not pnpm/yarn) · Drizzle O
 - Secrets are never logged: no tokens, keys, connection strings, or raw env values in logs or error messages.
 - Webhook handlers verify, persist minimally, return fast, and push work to Inngest.
 - Model IDs come from env vars (`MODEL_FAST`, `MODEL_SMART`, `EMBEDDING_MODEL`), never hardcoded.
+- Only gemini-3.5-flash-lite is used for text (free-tier limits). `MODEL_SMART` is optional and defaults to `MODEL_FAST`.
 - Never invent API shapes for the Meta Graph API, Google OAuth, Google Calendar or Gemini. If unsure, say so and ask.
 - Prefer small pure functions with unit tests for security-critical code (signature checks, allowlist, token crypto, 24h window).
 - Schema changes: edit `src/lib/db/schema.ts`, then `npm run db:generate`, then `npm run db:migrate`. Don't hand-edit generated SQL except for things drizzle-kit can't express (e.g. `CREATE EXTENSION`).
@@ -54,6 +55,15 @@ Next.js 16 App Router · TypeScript (strict) · npm (not pnpm/yarn) · Drizzle O
 | `link_note` | a link with nothing readable (unreadable page, Instagram, YouTube metadata only) and no note from the user | free text (or *skip*) | keep the link as is |
 | `voice_check` | a voice transcript Gemini marks `clarity: "unclear"`; asked after saving it as a note (no intent routing). Takes priority over the other kinds; confirming asks the date_pick/offer_reminder it would have asked | Looks right (`yes`) / I'll type it (`no`) → then free text: the typed text re-runs intent + understand and rewrites the SAME item | keep the transcript |
 
+## Gemini rate limits
+
+- Free tier for flash-lite: 15 RPM / 500 RPD per Google project; RPD resets at midnight Pacific. We stay under `GEMINI_RPM` (default 12) and `GEMINI_RPD` (default 450).
+- Every model call takes a slot first (`withAiSlot` in `src/lib/ai/rate-limit.ts`; `generateJson` does it for every attempt, embeddings must too, under their own model key). Counts are in `ai_rate_windows` (one row per model per UTC minute; one atomic conditional upsert; the day = sum of the model's rows since Pacific midnight). Refused calls are not counted.
+- Minute full → Inngest `RetryAfterError` (seconds to the next minute + 1–4 s jitter). Gemini 429 → `RetryAfterError` after `RetryInfo.retryDelay` from the error body (else 30 s); 503 → 10 s; always + jitter, never an instant retry. Scripts call `waitOnRateLimits()` to sleep and retry in-process instead.
+- Day used up → `AiQuotaExhaustedError`, no call. process-message turns it into a value (`guardQuota`, `withMedia` → `ai_quota`), saves the message with no AI fields (text raw; voice/image/PDF as a placeholder with caption) and replies `AI_LIMIT_REPLY`, no question. Answer actions that need AI (link_note, voice retype) update the item raw. Re-processing comes in Phase 9.
+- Obvious messages skip the model (`shortcutIntent`): greetings/thanks/ok/👍 → smalltalk, "remind me…"/"yaad dilana…" → reminder.
+- process-message has `retries: 5`: rate-limit waits use up retries. Code that catches model errors must rethrow `RetryAfterError` and `AiQuotaExhaustedError` (see `extractYouTube`).
+
 ## Media (Phase 5)
 
 - `routeMessage` (pure) picks the reader by WhatsApp type/MIME: image (jpeg/png/webp), PDF, audio (voice notes are OGG/Opus, sent to Gemini as `audio/ogg`: verified to work, no conversion). Other documents → "I can read PDFs, images, links, text and voice notes for now."; sticker/video/location/contacts → "I can't save that type yet."
@@ -75,8 +85,9 @@ src/
     functions/         Inngest functions; index.ts lists everything served
   lib/
     ai/
-      gemini.ts        GoogleGenAI client + generateJson (Zod → Gemini JSON schema, one retry on validation failure, logs model/latency/tokens only)
-      intent.ts        classify text: save_note | question | reminder | smalltalk (low confidence → save_note)
+      gemini.ts        GoogleGenAI client + generateJson (Zod → Gemini JSON schema, one retry on validation failure, logs model/latency/tokens only); 429/503 → RetryAfterError
+      rate-limit.ts    shared per-model limiter over ai_rate_windows: withAiSlot, AiQuotaExhaustedError, guardQuota, waitOnRateLimits (scripts)
+      intent.ts        classify text: save_note | question | reminder | smalltalk (low confidence → save_note); shortcutIntent skips the model for obvious ones
       understand.ts    title/summary/topic/kind/priority/entities/reminder/date_question extraction (MODEL_FAST); lengths clamped, past reminders dropped (finishUnderstanding, shared with media); the summary describes only the user's content (SUMMARY_CONTENT_RULE), never Nexus's reasoning
       date-guards.ts   pure, deterministic date ambiguity checks run after the model (weekday = today, "next <weekday>" ≤2 days away, bare hour without am/pm) → 2-option date question; never invent a date. Reused by Phase 7's parseReminder
       media.ts         inlineData readers: readImage (OCR + description + understand fields), readPdf (+ key_text ≤8,000), transcribeAudio (verbatim transcript, English translation, clarity)
@@ -122,6 +133,7 @@ drizzle/               Generated SQL migrations + snapshots (0000 hand-prepended
 scripts/
   db-check.ts          Prints PG version, checks pgvector, lists tables
   test-voice.ts        Transcribes ./samples/voice.ogg (or a given path) with the app's code; samples/ is gitignored
+  eval-understand.ts   Real-Gemini eval of understand() (dates, summary length); waits on the shared limiter
 drizzle.config.ts      drizzle-kit config (reads DATABASE_URL from .env.local)
 vitest.config.mts      Vitest (node environment, `@` -> src)
 src/test/fake-db.ts    Test helper: records drizzle builder chains in place of getDb()
@@ -137,6 +149,7 @@ npm run db:generate    # drizzle-kit generate (new migration from schema.ts)
 npm run db:migrate     # drizzle-kit migrate (apply to DATABASE_URL)
 npx tsx scripts/db-check.ts
 npx tsx scripts/test-voice.ts [path]   # live Gemini check of a voice note
+npx tsx scripts/eval-understand.ts     # live eval of understand(); ≤ GEMINI_RPM calls/min
 ```
 
 npm blocks package install scripts by default. Currently unapproved and not needed: `protobufjs` (postinstall only prints a version warning) and `esbuild` (works via `@esbuild/win32-x64`). Approve per package with `--allow-scripts=<name>` only if something actually breaks; never disable the protection globally.

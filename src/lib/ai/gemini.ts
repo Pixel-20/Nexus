@@ -1,6 +1,8 @@
-import { type Content, FinishReason, GoogleGenAI, type MediaResolution, type Part } from "@google/genai";
+import { ApiError, type Content, FinishReason, GoogleGenAI, type MediaResolution, type Part } from "@google/genai";
+import { RetryAfterError } from "inngest";
 import { z } from "zod";
 import { env } from "@/lib/env";
+import { jitterMs, withAiSlot } from "./rate-limit";
 
 /** One shared client, created on first use (env is validated lazily). */
 let client: GoogleGenAI | undefined;
@@ -101,6 +103,57 @@ export function parseModelJson<S extends z.ZodType>(schema: S, text: string): Pa
   };
 }
 
+// ---------- API errors → retry later ----------
+
+/** 429 without a usable retryDelay. */
+export const RATE_LIMITED_RETRY_MS = 30_000;
+/** 503: the model is overloaded. */
+export const UNAVAILABLE_RETRY_MS = 10_000;
+
+/**
+ * The retryDelay of a 429, in ms, or null. The SDK's ApiError.message is the
+ * response body as JSON (JSON.stringify in throwErrorIfNotOK); Google API
+ * errors are google.rpc.Status: { error: { code, message, status, details } },
+ * where a details entry of @type "type.googleapis.com/google.rpc.RetryInfo"
+ * carries retryDelay as a proto Duration string ("37s", "1.5s"). Anything
+ * else (not JSON, no RetryInfo, odd format) → null.
+ */
+export function geminiRetryDelayMs(message: string): number | null {
+  let body: unknown;
+  try {
+    body = JSON.parse(message);
+  } catch {
+    return null;
+  }
+  if (Array.isArray(body)) body = body[0];
+  const details = (body as { error?: { details?: unknown } } | null)?.error?.details;
+  if (!Array.isArray(details)) return null;
+  for (const d of details) {
+    const entry = d as { "@type"?: unknown; retryDelay?: unknown } | null;
+    if (typeof entry?.["@type"] !== "string" || !entry["@type"].endsWith("google.rpc.RetryInfo")) continue;
+    const match = typeof entry.retryDelay === "string" ? /^(\d+(?:\.\d+)?)s$/.exec(entry.retryDelay) : null;
+    if (match) return Math.ceil(Number(match[1]) * 1000);
+  }
+  return null;
+}
+
+/**
+ * 429 → retry after Gemini's retryDelay (else 30s); 503 → after 10s. Always
+ * plus a little jitter: never an instant retry. Other errors → null (thrown as they are).
+ * The returned error carries no API message (it can quote the request).
+ */
+export function toRetryAfterError(err: unknown, label: string, random?: () => number): RetryAfterError | null {
+  if (!(err instanceof ApiError)) return null;
+  if (err.status === 429) {
+    const delay = geminiRetryDelayMs(err.message) ?? RATE_LIMITED_RETRY_MS;
+    return new RetryAfterError(`Gemini 429 (${label})`, delay + jitterMs(random));
+  }
+  if (err.status === 503) {
+    return new RetryAfterError(`Gemini 503 (${label})`, UNAVAILABLE_RETRY_MS + jitterMs(random));
+  }
+  return null;
+}
+
 export type GenerateJsonOptions = {
   /** Short name for logs, e.g. "intent". */
   label?: string;
@@ -113,7 +166,9 @@ export type GenerateJsonOptions = {
  * Calls Gemini with JSON output constrained by `schema`, then validates with
  * Zod. On a validation failure it retries once, showing the model its previous
  * answer and the validation error; a second failure throws GeminiOutputError.
- * API errors are not retried here (Inngest retries the step).
+ * Every call (the retry included) first takes a slot from the shared limiter
+ * (rate-limit.ts): a full minute or a 429/503 throws RetryAfterError (Inngest
+ * retries the step later), a used-up day throws AiQuotaExhaustedError.
  */
 export async function generateJson<S extends z.ZodType>(
   model: string,
@@ -127,7 +182,9 @@ export async function generateJson<S extends z.ZodType>(
   const contents: Content[] = [{ role: "user", parts }];
 
   for (let attempt = 1; ; attempt++) {
-    const text = await callModel({ model, systemPrompt, contents, responseJsonSchema, options, label, attempt });
+    const text = await withAiSlot(model, () =>
+      callModel({ model, systemPrompt, contents, responseJsonSchema, options, label, attempt }),
+    );
     const parsed = parseModelJson(schema, text);
     if (parsed.ok) return parsed.data;
 
@@ -196,6 +253,7 @@ async function callModel(args: {
     }
     return res.text ?? "";
   } catch (err) {
+    const retry = toRetryAfterError(err, label);
     console.warn("[gemini] call failed", {
       label,
       model,
@@ -203,7 +261,8 @@ async function callModel(args: {
       latencyMs: Math.round(performance.now() - started),
       status: (err as { status?: unknown })?.status,
       error: (err as Error)?.name,
+      retryAfterSeconds: retry?.retryAfter,
     });
-    throw err;
+    throw retry ?? err;
   }
 }

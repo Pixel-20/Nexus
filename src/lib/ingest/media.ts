@@ -1,15 +1,22 @@
+import { AiQuotaExhaustedError } from "@/lib/ai/rate-limit";
 import { downloadMedia, MediaDownloadError, type MediaFile, MediaTooLargeError, TOO_BIG_REPLY } from "@/lib/whatsapp/media";
 
 export const MEDIA_UNAVAILABLE_REPLY = "I couldn't download that file from WhatsApp — please send it again.";
 
 /** A media step's result. Plain JSON (an Inngest step result): bytes never leave the step. */
-export type MediaStepResult<T> = { status: "ok"; value: T } | { status: "too_big" } | { status: "unavailable" };
+export type MediaStepResult<T> =
+  | { status: "ok"; value: T }
+  | { status: "too_big" }
+  | { status: "unavailable" }
+  /** The daily AI limit is used up: nothing was read. */
+  | { status: "ai_quota" };
 
 /**
  * Downloads the media and hands the bytes to `read` (a Gemini call) in the
  * same step: Inngest step results are JSON with a size cap, so the bytes
  * themselves can't be memoized between steps. Too big / gone for good
- * (4xx) become a result to reply with; anything transient throws, so the step retries.
+ * (4xx) become a result to reply with; anything transient throws, so the step
+ * retries. The daily AI limit becomes { status: "ai_quota" }.
  */
 export async function withMedia<T>(mediaId: string, read: (file: MediaFile) => Promise<T>): Promise<MediaStepResult<T>> {
   let file: MediaFile;
@@ -26,7 +33,12 @@ export async function withMedia<T>(mediaId: string, read: (file: MediaFile) => P
     }
     throw err;
   }
-  return { status: "ok", value: await read(file) };
+  try {
+    return { status: "ok", value: await read(file) };
+  } catch (err) {
+    if (err instanceof AiQuotaExhaustedError) return { status: "ai_quota" };
+    throw err;
+  }
 }
 
 /** The reply for a media step that didn't produce a value. */

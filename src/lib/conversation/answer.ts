@@ -1,12 +1,14 @@
 import { and, eq } from "drizzle-orm";
 import { allDayOf, applyBareHourGuard, sameDayCandidates } from "@/lib/ai/date-guards";
 import { classifyIntent, shouldAskIntent } from "@/lib/ai/intent";
+import { orNullOnQuota } from "@/lib/ai/rate-limit";
 import { futureReminderOrNull, understand } from "@/lib/ai/understand";
 import { formatReminderTime } from "@/lib/calendar/event";
 import { createReminderForItem, itemReminderReply } from "@/lib/calendar/item-reminder";
 import { getDb } from "@/lib/db/client";
 import { items } from "@/lib/db/schema";
 import {
+  AI_LIMIT_REPLY,
   buildItemDraft,
   formatSavedReply,
   handleIntent,
@@ -286,16 +288,20 @@ async function answerLinkNote(c: LinkNoteContext, note: string, ctx: AnswerConte
     notice: null,
     hint: c.hint,
   };
-  const understanding = await understand(source.content, {
-    now,
-    timezone: ctx.timezone,
-    sourceLabel: SOURCE_LABELS[sourceType],
-    url: source.sourceUrl,
-    note,
-    hint: source.hint,
-  });
+  // The daily AI limit: the note is still added to the item, raw.
+  const understanding = await orNullOnQuota(() =>
+    understand(source.content, {
+      now,
+      timezone: ctx.timezone,
+      sourceLabel: SOURCE_LABELS[sourceType],
+      url: source.sourceUrl,
+      note,
+      hint: source.hint,
+    }),
+  );
   const draft = buildItemDraft(source, note, understanding);
   await updateItemFromDraft(ctx.userId, c.itemId, draft);
+  if (!understanding) return { reply: AI_LIMIT_REPLY };
 
   const base = { inboundMessageId: c.inboundMessageId, itemId: c.itemId };
   const question = draft.dateQuestion
@@ -318,23 +324,29 @@ async function answerVoiceCheck(c: VoiceCheckContext, input: AnswerInput, ctx: A
  * The user typed what they said: the text pipeline runs again on it (intent →
  * understand) and rewrites the SAME item, never a second one. If it turns out
  * not to be a note, the voice item is archived and the intent handled instead.
+ * With the daily AI limit used up, the typed text replaces the item's text raw.
  */
 async function answerVoiceRetype(c: VoiceCheckContext, text: string, ctx: AnswerContext, now: Date): Promise<ReplyPlan> {
-  const classified = await classifyIntent(text);
-  if (classified.intent !== "save_note") {
+  const classified = await orNullOnQuota(() => classifyIntent(text));
+  if (classified && classified.intent !== "save_note") {
     await archiveItem(ctx.userId, c.itemId);
     return handleIntent(classified.intent, text);
   }
 
   const source = voiceSource(text);
-  const understanding = await understand(source.content, {
-    now,
-    timezone: ctx.timezone,
-    sourceLabel: SOURCE_LABELS.voice,
-    hint: "The user typed this to correct the transcript of their voice note.",
-  });
+  const understanding = classified
+    ? await orNullOnQuota(() =>
+        understand(source.content, {
+          now,
+          timezone: ctx.timezone,
+          sourceLabel: SOURCE_LABELS.voice,
+          hint: "The user typed this to correct the transcript of their voice note.",
+        }),
+      )
+    : null;
   const draft = buildItemDraft(source, "", understanding);
   await updateItemFromDraft(ctx.userId, c.itemId, draft);
+  if (!classified || !understanding) return { reply: AI_LIMIT_REPLY };
 
   return {
     reply: formatSavedReply(draft, SAVED_LEAD.updated),

@@ -42,7 +42,7 @@ const booleanString = z.enum(["true", "false"]).transform((v) => v === "true");
 
 const required = z.string().min(1);
 
-export const envSchema = z.object({
+const baseSchema = z.object({
   APP_URL: z.url(),
   ALLOWED_WA_IDS: allowedWaIds,
   DEFAULT_TIMEZONE: required.default("Asia/Kolkata"),
@@ -57,9 +57,13 @@ export const envSchema = z.object({
 
   GEMINI_API_KEY: required,
   MODEL_FAST: required,
-  MODEL_SMART: required,
+  /** Optional: defaults to MODEL_FAST (only flash-lite is used for text, for free-tier limits). */
+  MODEL_SMART: required.optional(),
   EMBEDDING_MODEL: required,
   EMBEDDING_DIM: z.coerce.number().int().positive().default(768),
+  /** Shared Gemini limiter (src/lib/ai/rate-limit.ts): headroom under the free tier's 15 RPM / 500 RPD. */
+  GEMINI_RPM: z.coerce.number().int().positive().default(12),
+  GEMINI_RPD: z.coerce.number().int().positive().default(450),
 
   GOOGLE_CLIENT_ID: required,
   GOOGLE_CLIENT_SECRET: required,
@@ -70,14 +74,16 @@ export const envSchema = z.object({
   INNGEST_SIGNING_KEY: required.optional(),
 });
 
-export type Env = z.infer<typeof envSchema>;
+export const envSchema = baseSchema.transform((e) => ({ ...e, MODEL_SMART: e.MODEL_SMART ?? e.MODEL_FAST }));
+
+export type Env = z.output<typeof envSchema>;
 
 type Source = Record<string, string | undefined>;
 
 /** Pure parser (used directly by tests). Empty strings count as missing. */
 export function parseEnv(source: Source): Env {
   const cleaned: Source = {};
-  for (const key of Object.keys(envSchema.shape)) {
+  for (const key of Object.keys(baseSchema.shape)) {
     const value = source[key]?.trim();
     cleaned[key] = value ? value : undefined;
   }

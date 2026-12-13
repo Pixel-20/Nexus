@@ -1,8 +1,10 @@
 import { MediaResolution } from "@google/genai";
+import { RetryAfterError } from "inngest";
 import { Readability } from "@mozilla/readability";
 import { JSDOM, VirtualConsole } from "jsdom";
 import { z } from "zod";
 import { generateJson } from "@/lib/ai/gemini";
+import { AiQuotaExhaustedError } from "@/lib/ai/rate-limit";
 import { trimToSentenceLogged } from "@/lib/ai/understand";
 import { env } from "@/lib/env";
 import { safeFetch, SafeFetchError } from "./ssrf";
@@ -241,7 +243,9 @@ async function extractYouTube(url: string, watchUrl: string): Promise<LinkExtrac
   let description: string | null = null;
   try {
     description = await describeYouTubeVideo(watchUrl);
-  } catch {
+  } catch (err) {
+    // Rate limits are not "unreadable": retry the step later / save the message raw.
+    if (err instanceof RetryAfterError || err instanceof AiQuotaExhaustedError) throw err;
     // Logged by generateJson (status only). Fall back to metadata.
   }
 

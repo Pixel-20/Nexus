@@ -50,6 +50,21 @@ describe("parseEnv", () => {
     expect(env.GOOGLE_OAUTH_TESTING).toBe(true);
   });
 
+  it("MODEL_SMART is optional and defaults to MODEL_FAST", () => {
+    expect(parseEnv({ ...valid, MODEL_SMART: undefined }).MODEL_SMART).toBe("fast-model");
+    expect(parseEnv({ ...valid, MODEL_SMART: "" }).MODEL_SMART).toBe("fast-model");
+    expect(parseEnv(valid).MODEL_SMART).toBe("smart-model");
+  });
+
+  it("GEMINI_RPM / GEMINI_RPD default to 12 / 450 and must be positive integers", () => {
+    const env = parseEnv(valid);
+    expect(env.GEMINI_RPM).toBe(12);
+    expect(env.GEMINI_RPD).toBe(450);
+    expect(parseEnv({ ...valid, GEMINI_RPM: "5", GEMINI_RPD: "100" })).toMatchObject({ GEMINI_RPM: 5, GEMINI_RPD: 100 });
+    expect(() => parseEnv({ ...valid, GEMINI_RPM: "0" })).toThrow(/GEMINI_RPM/);
+    expect(() => parseEnv({ ...valid, GEMINI_RPD: "lots" })).toThrow(/GEMINI_RPD/);
+  });
+
   it("reports an invalid ALLOWED_WA_IDS without echoing its value", () => {
     expect(() => parseEnv({ ...valid, ALLOWED_WA_IDS: "secret-ish-value" })).toThrow(
       /ALLOWED_WA_IDS: every entry must be digits only/,

@@ -7,6 +7,10 @@
  * "Now" is pinned to Sun 13 Dec 2026 10:00 Asia/Kolkata so expected dates are
  * fixed. Prints each case's output next to what is expected, then a summary
  * table. Dates are checked automatically; titles and summaries are for eyeballing.
+ *
+ * Uses the app's shared limiter (ai_rate_windows): it can never go over
+ * GEMINI_RPM, counting the app's own calls too. Waits for the next minute
+ * (or Gemini's retryDelay on a 429/503) in-process instead of failing.
  */
 import { config } from "dotenv";
 
@@ -14,9 +18,8 @@ config({ path: ".env.local", quiet: true });
 
 const NOW = new Date("2026-12-13T10:00:00+05:30"); // a Sunday
 const TZ = "Asia/Kolkata";
-/** One at a time: the free tier rate-limits bursts (429) and the fast model sheds load (503). */
+/** One at a time; the shared limiter spaces the calls out. */
 const CONCURRENCY = 1;
-const RETRY_DELAYS_MS = [15_000, 45_000];
 
 type Expect =
   | { kind: "reminder"; date: string; allDay: boolean }
@@ -45,6 +48,8 @@ const CASES: Case[] = [
 ];
 
 async function main() {
+  const { waitOnRateLimits } = await import("@/lib/ai/rate-limit");
+  waitOnRateLimits();
   const { understand } = await import("@/lib/ai/understand");
   const { endsSentence } = await import("@/lib/ai/prompt");
   const { localDate, formatReminderTime } = await import("@/lib/calendar/event");
@@ -89,21 +94,10 @@ async function main() {
     Array.from({ length: CONCURRENCY }, async () => {
       while (next < CASES.length) {
         const i = next++;
-        for (let attempt = 0; ; attempt++) {
-          try {
-            results[i] = await understand(CASES[i].text, { now: NOW, timezone: TZ, sourceLabel: SOURCE_LABELS.text });
-            break;
-          } catch (err) {
-            const status = (err as { status?: number }).status;
-            const delay = RETRY_DELAYS_MS[attempt];
-            if ((status === 429 || status === 503) && delay) {
-              console.warn(`case ${i + 1}: HTTP ${status}, retrying in ${delay / 1000}s`);
-              await new Promise((r) => setTimeout(r, delay));
-              continue;
-            }
-            results[i] = err as Error;
-            break;
-          }
+        try {
+          results[i] = await understand(CASES[i].text, { now: NOW, timezone: TZ, sourceLabel: SOURCE_LABELS.text });
+        } catch (err) {
+          results[i] = err as Error;
         }
       }
     }),

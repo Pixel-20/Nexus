@@ -29,6 +29,13 @@
       "when": 1797150187073,
       "tag": "0003_wild_leo",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797158667447,
+      "tag": "0004_woozy_husk",
+      "breakpoints": true
     }
   ]
 }

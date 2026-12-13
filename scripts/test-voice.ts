@@ -16,6 +16,8 @@ config({ path: ".env.local", quiet: true });
 async function main() {
   const path = process.argv[2] ?? "samples/voice.ogg";
   const { readFile } = await import("node:fs/promises");
+  const { waitOnRateLimits } = await import("@/lib/ai/rate-limit");
+  waitOnRateLimits(); // shared limiter: wait for a free slot instead of failing
   const { transcribeAudio } = await import("@/lib/ai/media");
 
   const data = await readFile(path);

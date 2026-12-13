@@ -7,6 +7,7 @@ import {
   jsonb,
   pgEnum,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -209,4 +210,18 @@ export const conversationQuestions = pgTable(
     uniqueIndex("conversation_questions_one_open_idx").on(t.userId).where(sql`status = 'open'`),
     index("conversation_questions_user_created_idx").on(t.userId, t.createdAt.desc()),
   ],
+);
+
+/**
+ * Shared Gemini rate limiter (src/lib/ai/rate-limit.ts): one row per model per
+ * UTC minute. Not user data: the quota is per Google project, shared by all users.
+ */
+export const aiRateWindows = pgTable(
+  "ai_rate_windows",
+  {
+    model: text("model").notNull(),
+    windowStart: tstz("window_start").notNull(),
+    count: integer("count").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.model, t.windowStart] })],
 );

@@ -12,6 +12,11 @@ vi.mock("@google/genai", async (importOriginal) => ({
   },
 }));
 vi.mock("@/lib/db/client", () => ({ getDb: () => fake.db }));
+// The shared limiter is tested in rate-limit.test.ts; here every call gets a slot.
+vi.mock("@/lib/ai/rate-limit", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/rate-limit")>()),
+  withAiSlot: (_model: string, call: () => Promise<unknown>) => call(),
+}));
 vi.mock("@/lib/env", () => ({ env: { GEMINI_API_KEY: "k", MODEL_FAST: "fast", DEFAULT_TIMEZONE: "Asia/Kolkata" } }));
 
 const { acceptDateAnswer, resolveFreeTextAnswer } = await import("./resolve");

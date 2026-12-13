@@ -1,0 +1,180 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createFakeDb } from "@/test/fake-db";
+
+/**
+ * process-message when the daily AI limit is used up: the message is saved
+ * raw (no AI fields) and the user is told. The handler runs with a fake
+ * `step` (run = call + JSON round trip, like a memoized step result).
+ */
+
+const fake = createFakeDb();
+const m = vi.hoisted(() => ({
+  classifyIntent: vi.fn(),
+  understand: vi.fn(),
+  transcribeAudio: vi.fn(),
+  readImage: vi.fn(),
+  extractLink: vi.fn(),
+  saveItem: vi.fn(),
+  sendText: vi.fn(),
+  askQuestion: vi.fn(),
+  downloadMedia: vi.fn(),
+}));
+
+vi.mock("@/lib/db/client", () => ({ getDb: () => fake.db }));
+vi.mock("@/lib/env", () => ({ env: { DEFAULT_TIMEZONE: "Asia/Kolkata" } }));
+vi.mock("@/lib/ai/intent", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/intent")>()),
+  classifyIntent: m.classifyIntent,
+}));
+vi.mock("@/lib/ai/understand", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/understand")>()),
+  understand: m.understand,
+}));
+vi.mock("@/lib/ai/media", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/media")>()),
+  transcribeAudio: m.transcribeAudio,
+  readImage: m.readImage,
+}));
+vi.mock("@/lib/ingest/link", () => ({ extractLink: m.extractLink }));
+vi.mock("@/lib/ingest/save", () => ({ saveItem: m.saveItem }));
+vi.mock("@/lib/whatsapp/media", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/whatsapp/media")>()),
+  downloadMedia: m.downloadMedia,
+}));
+vi.mock("@/lib/conversation/answer", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/conversation/answer")>()),
+  findTargetQuestion: async () => null,
+}));
+vi.mock("@/lib/whatsapp/client", () => ({
+  sendText: m.sendText,
+  askQuestion: m.askQuestion,
+  claimPendingNotes: async () => [],
+  appendPendingNotes: async (_userId: string, text: string) => text,
+}));
+
+const { processMessage } = await import("./process-message");
+const { AiQuotaExhaustedError } = await import("@/lib/ai/rate-limit");
+const { AI_LIMIT_REPLY } = await import("@/lib/ingest/item");
+
+const USER_ID = "00000000-0000-4000-8000-000000000001";
+const INBOUND_ID = "00000000-0000-4000-8000-000000000002";
+const quota = () => new AiQuotaExhaustedError("gemini-3.5-flash-lite");
+
+type Handler = (ctx: { event: unknown; step: unknown }) => Promise<unknown>;
+const handler = (processMessage as unknown as { fn: Handler }).fn;
+
+const steps: string[] = [];
+const step = {
+  run: async (id: string, fn: () => Promise<unknown>) => {
+    steps.push(id);
+    const value = await fn();
+    return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+  },
+  sendEvent: vi.fn(),
+};
+
+function inbound(message: Record<string, unknown>) {
+  fake.queue(
+    [{ raw: { id: "wamid.1", from: "919800000000", timestamp: "1", ...message }, waMessageId: "wamid.1" }],
+    [{ waId: "919800000000", timezone: "Asia/Kolkata" }],
+  );
+  return handler({ event: { data: { inboundMessageId: INBOUND_ID, userId: USER_ID } }, step });
+}
+
+/** The draft passed to saveItem. */
+const savedDraft = () => m.saveItem.mock.calls[0][2];
+
+const NO_AI_FIELDS = {
+  summary: null,
+  topic: null,
+  priority: "medium",
+  entities: [],
+  actionItems: [],
+  suggestedReminder: null,
+  dateQuestion: null,
+};
+
+beforeEach(() => {
+  fake.reset();
+  steps.length = 0;
+  Object.values(m).forEach((fn) => fn.mockReset());
+  m.saveItem.mockResolvedValue({ itemId: "item-1" });
+  m.sendText.mockResolvedValue({ status: "sent" });
+  vi.spyOn(console, "info").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+});
+
+describe("process-message at the daily AI limit", () => {
+  it("retries 5 times (rate-limit waits use up retries)", () => {
+    expect((processMessage as unknown as { opts: { retries: number } }).opts.retries).toBe(5);
+  });
+
+  it("classifier over the limit: saves the raw text as a note, no AI fields, and says so", async () => {
+    m.classifyIntent.mockRejectedValueOnce(quota());
+    await inbound({ type: "text", text: { body: "Dentist on the 5th, ask about the crown" } });
+
+    expect(m.saveItem).toHaveBeenCalledExactlyOnceWith(USER_ID, "wamid.1", expect.anything());
+    expect(savedDraft()).toMatchObject({
+      sourceType: "text",
+      contentText: "Dentist on the 5th, ask about the crown",
+      contentKind: "note",
+      ...NO_AI_FIELDS,
+    });
+    expect(m.understand).not.toHaveBeenCalled();
+    expect(m.sendText).toHaveBeenCalledExactlyOnceWith("919800000000", AI_LIMIT_REPLY);
+    expect(m.askQuestion).not.toHaveBeenCalled();
+    expect(steps).toContain("mark-done");
+  });
+
+  it("understand over the limit: still saved, raw", async () => {
+    m.classifyIntent.mockResolvedValueOnce({
+      intent: "save_note",
+      raw: { intent: "save_note", confidence: 0.95, alternative: "question" },
+    });
+    m.understand.mockRejectedValueOnce(quota());
+    await inbound({ type: "text", text: { body: "Idea: flashcards from voice notes" } });
+
+    expect(savedDraft()).toMatchObject({ contentText: "Idea: flashcards from voice notes", ...NO_AI_FIELDS });
+    expect(m.sendText).toHaveBeenCalledExactlyOnceWith("919800000000", AI_LIMIT_REPLY);
+  });
+
+  it("a link whose reading hits the limit: the whole text (URL included) is the note", async () => {
+    m.extractLink.mockRejectedValueOnce(quota());
+    await inbound({ type: "text", text: { body: "watch later https://youtu.be/abc123" } });
+
+    expect(savedDraft()).toMatchObject({
+      sourceType: "text",
+      contentText: "watch later https://youtu.be/abc123",
+      ...NO_AI_FIELDS,
+    });
+    expect(m.understand).not.toHaveBeenCalled();
+    expect(m.sendText).toHaveBeenCalledExactlyOnceWith("919800000000", AI_LIMIT_REPLY);
+  });
+
+  it("a voice note that can't be transcribed: saved as a placeholder to transcribe later", async () => {
+    m.downloadMedia.mockResolvedValueOnce({ data: Buffer.from("ogg"), mimeType: "audio/ogg", fileSize: 3 });
+    m.transcribeAudio.mockRejectedValueOnce(quota());
+    await inbound({ type: "audio", audio: { id: "media-1", mime_type: "audio/ogg; codecs=opus", voice: true } });
+
+    expect(savedDraft()).toMatchObject({ sourceType: "voice", title: "Voice note", contentText: null, ...NO_AI_FIELDS });
+    expect(m.sendText).toHaveBeenCalledExactlyOnceWith("919800000000", AI_LIMIT_REPLY);
+  });
+
+  it("an image that can't be read: saved with its caption", async () => {
+    m.downloadMedia.mockResolvedValueOnce({ data: Buffer.from("jpg"), mimeType: "image/jpeg", fileSize: 3 });
+    m.readImage.mockRejectedValueOnce(quota());
+    await inbound({ type: "image", image: { id: "media-2", mime_type: "image/jpeg", caption: "receipt" } });
+
+    expect(savedDraft()).toMatchObject({ sourceType: "image", title: "Image", contentText: "Note: receipt", ...NO_AI_FIELDS });
+    expect(m.sendText).toHaveBeenCalledExactlyOnceWith("919800000000", AI_LIMIT_REPLY);
+  });
+
+  it("greetings need no AI: answered even at the limit", async () => {
+    // The real classifier: its shortcut answers before any model call.
+    const actual = await vi.importActual<typeof import("@/lib/ai/intent")>("@/lib/ai/intent");
+    m.classifyIntent.mockImplementationOnce(actual.classifyIntent);
+    await inbound({ type: "text", text: { body: "thanks!" } });
+    expect(m.saveItem).not.toHaveBeenCalled();
+    expect(m.sendText.mock.calls[0][1]).not.toBe(AI_LIMIT_REPLY);
+  });
+});

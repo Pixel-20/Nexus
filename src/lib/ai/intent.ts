@@ -47,7 +47,57 @@ export function resolveIntent(result: Pick<IntentResult, "intent" | "confidence"
   return result.intent;
 }
 
+// ---------- shortcuts: obvious messages need no model call ----------
+
+/** Whole-message pleasantries: every word must be one of these (after normalising). */
+const SMALLTALK_WORDS = new Set([
+  "hi", "hii", "hiii", "hey", "heyy", "hello", "helo", "hola", "namaste", "yo",
+  "thanks", "thank", "thx", "ty", "tysm", "shukriya", "dhanyavad", "dhanyavaad",
+  "ok", "okay", "okk", "k", "kk", "cool", "great", "nice", "gm", "gn",
+  "you", "a", "lot", "so", "much", "good", "morning", "night", "nexus",
+]);
+/** Words that make a message smalltalk on their own; the rest above only pad them ("thank you so much"). */
+const SMALLTALK_CORE = new Set([
+  "hi", "hii", "hiii", "hey", "heyy", "hello", "helo", "hola", "namaste", "yo",
+  "thanks", "thank", "thx", "ty", "tysm", "shukriya", "dhanyavad", "dhanyavaad",
+  "ok", "okay", "okk", "k", "kk", "cool", "great", "nice", "gm", "gn", "morning", "night",
+]);
+/** Reactions sent alone (any number of them, with or without skin tones). */
+const EMOJI_CLASS = String.raw`[\u{1F44D}\u{1F44C}\u{1F64F}\u{1F642}\u{1F60A}\u{1F600}\u{1F604}\u{1F44B}\u{2764}\u{1F525}\u{2705}\u{1F3FB}-\u{1F3FF}\u{FE0F}]`; // 👍 👌 🙏 🙂 😊 😀 😄 👋 ❤ 🔥 ✅, skin tones, VS16
+const SMALLTALK_EMOJI = new RegExp(`^(?:${EMOJI_CLASS}|\\s)+$`, "u");
+const SMALLTALK_EMOJI_CHARS = new RegExp(EMOJI_CLASS, "gu");
+/** Longer than this is never a bare greeting. */
+const MAX_SMALLTALK_CHARS = 40;
+const REMINDER_PREFIX = /^(?:remind me|yaad dilana)\b/i;
+
+/**
+ * The intent of an obvious message, or null (ask the classifier). Greetings,
+ * thanks and reactions → smalltalk; "remind me …" / "yaad dilana …" → reminder.
+ */
+export function shortcutIntent(text: string): Intent | null {
+  const t = text.trim();
+  if (!t) return null;
+  if (REMINDER_PREFIX.test(t)) return "reminder";
+  if (t.length > MAX_SMALLTALK_CHARS) return null;
+  if (SMALLTALK_EMOJI.test(t)) return "smalltalk";
+
+  const words = t
+    .toLowerCase()
+    .replace(SMALLTALK_EMOJI_CHARS, " ")
+    .replace(/[.,!?~]+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length === 0 || !words.every((w) => SMALLTALK_WORDS.has(w))) return null;
+  return words.some((w) => SMALLTALK_CORE.has(w)) ? "smalltalk" : null;
+}
+
+/** Classifies with the shortcuts first; the model is only called when no shortcut applies. */
 export async function classifyIntent(text: string): Promise<{ intent: Intent; raw: IntentResult }> {
+  const shortcut = shortcutIntent(text);
+  if (shortcut) {
+    console.info("[intent] shortcut", { intent: shortcut });
+    return { intent: shortcut, raw: { intent: shortcut, confidence: 1, alternative: "save_note" } };
+  }
   const raw = await generateJson(
     env.MODEL_FAST,
     SYSTEM_PROMPT,

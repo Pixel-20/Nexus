@@ -166,6 +166,8 @@ export const REMINDER_REPLY = "Reminders from text arrive in Phase 7.";
 export const SMALLTALK_REPLY = "Hi! 👋 Send me anything you want to remember — notes, ideas or links.\nSend 'help' for commands.";
 export const EMPTY_TEXT_REPLY = "Send me something to remember, or 'help' for commands.";
 export const EMPTY_VOICE_REPLY = "I couldn't hear any words in that voice note.";
+/** The daily AI limit is used up: the message was saved without AI fields. */
+export const AI_LIMIT_REPLY = "AI limit reached for today — saved it raw, I'll summarise it later.";
 
 export type NonNoteIntent = "question" | "reminder" | "smalltalk";
 

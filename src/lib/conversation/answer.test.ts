@@ -482,6 +482,20 @@ describe("voice_check", () => {
     expect(plan.question).toBeNull();
   });
 
+  it("at the daily AI limit the typed text still replaces the transcript, raw", async () => {
+    claimOk();
+    const { AiQuotaExhaustedError } = await import("@/lib/ai/rate-limit");
+    const { AI_LIMIT_REPLY } = await import("@/lib/ingest/item");
+    mocks.classifyIntent.mockRejectedValue(new AiQuotaExhaustedError("fast"));
+
+    const plan = await answerQuestion(retype, { optionId: null, text: "pay the electricity bill" }, ctx);
+
+    expect(mocks.understand).not.toHaveBeenCalled();
+    const update = fake.ops.find((o) => o.table === items && o.kind === "update");
+    expect(argsOf(update, "set")?.[0]).toMatchObject({ contentText: "pay the electricity bill", summary: null, topic: null });
+    expect(plan).toEqual({ reply: AI_LIMIT_REPLY });
+  });
+
   it("typed text that is a question archives the voice item and handles the intent", async () => {
     claimOk();
     mocks.classifyIntent.mockResolvedValue({

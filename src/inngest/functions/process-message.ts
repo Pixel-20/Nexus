@@ -1,6 +1,7 @@
 import { and, eq, ne } from "drizzle-orm";
 import { classifyIntent, shouldAskIntent } from "@/lib/ai/intent";
 import { readImage, readPdf, titleFromFilename, transcribeAudio, transcriptContent } from "@/lib/ai/media";
+import { guardQuota } from "@/lib/ai/rate-limit";
 import { understand } from "@/lib/ai/understand";
 import { parseCommand, runCommand } from "@/lib/commands/router";
 import {
@@ -26,6 +27,7 @@ import { getDb } from "@/lib/db/client";
 import { inboundMessages, users } from "@/lib/db/schema";
 import { env } from "@/lib/env";
 import {
+  AI_LIMIT_REPLY,
   buildItemDraft,
   EMPTY_TEXT_REPLY,
   EMPTY_VOICE_REPLY,
@@ -69,7 +71,8 @@ export const processMessage = inngest.createFunction(
     id: "process-whatsapp-message",
     triggers: [messageReceived],
     concurrency: { key: "event.data.userId", limit: 1 },
-    retries: 3,
+    // Rate-limit waits (RetryAfterError) use up retries too.
+    retries: 5,
     onFailure: async ({ event, error, step }) => {
       const { inboundMessageId, userId } = event.data.event.data;
 
@@ -186,8 +189,12 @@ export const processMessage = inngest.createFunction(
       } else if (text) {
         // Not a clear answer: one model call says what it means for this question
         // (a typed date for date_pick, an option or free text otherwise) or that it is something new.
-        const resolved = await step.run("resolve-answer", () => resolveFreeTextAnswer(q, text, { now: new Date(), timezone }));
-        if (resolved.relation === "answer") {
+        // With the daily AI limit used up, it is treated as a new message (and saved raw).
+        const resolvedStep = await step.run("resolve-answer", () =>
+          guardQuota(() => resolveFreeTextAnswer(q, text, { now: new Date(), timezone })),
+        );
+        const resolved = resolvedStep.status === "ok" ? resolvedStep.value : null;
+        if (resolved?.relation === "answer") {
           input = { optionId: resolved.optionId, text: resolved.text, date: resolved.date };
           method = "ai";
         }
@@ -201,6 +208,13 @@ export const processMessage = inngest.createFunction(
         });
       }
     }
+
+    /** The daily AI limit is used up: save what we have, with no AI fields, and say so. */
+    const saveRaw = async (source: IngestSource, note = ""): Promise<ReplyPlan> => {
+      const draft = buildItemDraft(source, note, null);
+      await step.run("save-item", () => saveItem(userId, loaded.waMessageId, draft));
+      return { reply: AI_LIMIT_REPLY };
+    };
 
     if (!plan) {
       // A new message: an open question it didn't answer gets its safe default and is superseded.
@@ -229,7 +243,13 @@ export const processMessage = inngest.createFunction(
           return { status: "ok" as const, value: { source, understanding: result.value } };
         });
 
-        if (read.status !== "ok") {
+        if (read.status === "ai_quota") {
+          const caption = messageRoute.caption ?? "";
+          plan =
+            messageRoute.type === "image"
+              ? await saveRaw({ ...noteSource(""), sourceType: "image" }, caption)
+              : await saveRaw(pdfSource(messageRoute.filename, "", titleFromFilename(messageRoute.filename)), caption);
+        } else if (read.status !== "ok") {
           plan = { reply: mediaFailureReply(read) };
         } else {
           const { source, understanding } = read.value;
@@ -252,6 +272,8 @@ export const processMessage = inngest.createFunction(
             }),
           };
         }
+      } else if (voice?.status === "ai_quota") {
+        plan = await saveRaw({ ...voiceSource(""), title: "Voice note" });
       } else if (voice && voice.status !== "ok") {
         plan = { reply: mediaFailureReply(voice) };
       } else if (!text) {
@@ -261,60 +283,78 @@ export const processMessage = inngest.createFunction(
         const link = transcription ? null : findFirstUrl(text);
         // An unclear transcript is always saved as a note first, then checked with the user.
         const voiceUnclear = transcription?.clarity === "unclear";
-        const classified =
-          link || voiceUnclear ? null : await step.run("classify-intent", () => classifyIntent(text));
+        const classifiedStep =
+          link || voiceUnclear ? null : await step.run("classify-intent", () => guardQuota(() => classifyIntent(text)));
+        const classified = classifiedStep?.status === "ok" ? classifiedStep.value : null;
+        // The daily AI limit at any step: the message is saved without AI fields, no question.
+        let aiLimited = classifiedStep?.status === "ai_quota";
         const intent = classified?.intent ?? "save_note";
 
         if (intent !== "save_note") {
           plan = handleIntent(intent, text);
         } else {
           // Save first, then (maybe) ask: ignoring the question must lose nothing.
-          const note = link ? link.note : "";
-          const source: IngestSource = link
-            ? await step.run("extract-link", () => extractLink(link.url, link.note))
-            : transcription
-              ? voiceSource(transcriptContent(transcription))
-              : noteSource(text);
-
-          const understanding = hasUnderstandableContent(source, note)
-            ? await step.run("understand", () =>
-                understand(source.content, {
-                  now: new Date(),
-                  timezone,
-                  sourceLabel: SOURCE_LABELS[source.sourceType],
-                  url: source.sourceUrl,
-                  note,
-                  hint: source.hint,
-                }),
-              )
+          const extracted = link
+            ? await step.run("extract-link", () => guardQuota(() => extractLink(link.url, link.note)))
             : null;
+          if (extracted?.status === "ai_quota") aiLimited = true;
+          // Unread link (AI limit): the whole text, URL included, is the note's content.
+          const note = link && extracted?.status === "ok" ? link.note : "";
+          const source: IngestSource =
+            extracted?.status === "ok"
+              ? extracted.value
+              : transcription
+                ? voiceSource(transcriptContent(transcription))
+                : noteSource(text);
+
+          const understood =
+            !aiLimited && hasUnderstandableContent(source, note)
+              ? await step.run("understand", () =>
+                  guardQuota(() =>
+                    understand(source.content, {
+                      now: new Date(),
+                      timezone,
+                      sourceLabel: SOURCE_LABELS[source.sourceType],
+                      url: source.sourceUrl,
+                      note,
+                      hint: source.hint,
+                    }),
+                  ),
+                )
+              : null;
+          if (understood?.status === "ai_quota") aiLimited = true;
+          const understanding = understood?.status === "ok" ? understood.value : null;
 
           const draft = buildItemDraft(source, note, understanding);
           const { itemId } = await step.run("save-item", () => saveItem(userId, loaded.waMessageId, draft));
-          plan = {
-            reply: formatSavedReply(draft),
-            question: voiceUnclear
-              ? voiceCheckSpec({
-                  inboundMessageId,
-                  itemId,
-                  transcript,
-                  title: draft.title,
-                  dateQuestion: draft.dateQuestion,
-                  suggestedReminder: draft.suggestedReminder,
-                })
-              : followUpQuestion({
-                  inboundMessageId,
-                  itemId,
-                  text,
-                  timezone,
-                  intent: classified?.raw ?? null,
-                  askIntent: classified ? shouldAskIntent(classified.raw, text) : false,
-                  linkNote: { needed: link !== null && needsLinkNote(source, note), hint: source.hint },
-                  title: draft.title,
-                  dateQuestion: draft.dateQuestion,
-                  suggestedReminder: draft.suggestedReminder,
-                }),
-          };
+          if (aiLimited) {
+            plan = { reply: AI_LIMIT_REPLY };
+          } else {
+            plan = {
+              reply: formatSavedReply(draft),
+              question: voiceUnclear
+                ? voiceCheckSpec({
+                    inboundMessageId,
+                    itemId,
+                    transcript,
+                    title: draft.title,
+                    dateQuestion: draft.dateQuestion,
+                    suggestedReminder: draft.suggestedReminder,
+                  })
+                : followUpQuestion({
+                    inboundMessageId,
+                    itemId,
+                    text,
+                    timezone,
+                    intent: classified?.raw ?? null,
+                    askIntent: classified ? shouldAskIntent(classified.raw, text) : false,
+                    linkNote: { needed: link !== null && needsLinkNote(source, note), hint: source.hint },
+                    title: draft.title,
+                    dateQuestion: draft.dateQuestion,
+                    suggestedReminder: draft.suggestedReminder,
+                  }),
+            };
+          }
         }
       }
     }
